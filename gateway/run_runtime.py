@@ -707,6 +707,37 @@ def publish_gateway_runtime_ready(runner):
     start_ready_hosted_services(runner)
 
 
+async def stop_gateway_teardown(runner, ctx):
+    """Ordered teardown phases, still inside _stop_impl's unchanged watchdog guard."""
+    from gateway.run import GatewayRunner
+    from gateway.run_shutdown import _effective_watchdog_leash, effective_stop_drain_timeout, logger
+
+    runner._shutdown_phase = 'begin_teardown'
+    await GatewayRunner._stop_begin_teardown(runner, ctx)
+    timeout = effective_stop_drain_timeout(runner)
+    if timeout < runner._restart_drain_timeout:
+        logger.warning(
+            "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
+            "timeout of %.0fs — launchd SIGKILLs past it",
+            timeout, runner._restart_drain_timeout, runner._launchd_exit_timeout_s,
+        )
+    runner._shutdown_phase = 'drain_active_work'
+    await GatewayRunner._stop_drain_active_work(runner, timeout, ctx)
+    if ctx.timed_out:
+        runner._shutdown_phase = 'interrupt_remaining_work'
+        await GatewayRunner._stop_interrupt_remaining_work(runner, ctx)
+    runner._shutdown_phase = 'settle_gateway_runtime'
+    await settle_gateway_runtime(runner, _effective_watchdog_leash(runner) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(runner))
+    runner._shutdown_phase = 'finalize_agents_and_adapters'
+    await GatewayRunner._stop_finalize_agents_and_adapters(runner, ctx)
+    runner._shutdown_phase = 'release_runtime_state'
+    await GatewayRunner._stop_release_runtime_state(runner, ctx)
+    runner._shutdown_phase = 'quiesce_and_close_session_dbs'
+    GatewayRunner._stop_quiesce_and_close_session_dbs(runner, timeout, ctx)
+    runner._shutdown_phase = 'persist_exit_state'
+    await GatewayRunner._stop_persist_exit_state(runner, ctx)
+
+
 async def _observe_gateway_stop(runner):
     """Join teardown without letting cancellation of an observer cancel the owner's stop."""
     task = runner._stop_task

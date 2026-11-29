@@ -2107,31 +2107,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
-            self._shutdown_phase = 'begin_teardown'
-            await GatewayRunner._stop_begin_teardown(self, ctx)
-            timeout = effective_stop_drain_timeout(self)
-            if timeout < self._restart_drain_timeout:
-                logger.warning(
-                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
-                    "timeout of %.0fs — launchd SIGKILLs past it",
-                    timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
-                )
-            self._shutdown_phase = 'drain_active_work'
-            await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
-            if ctx.timed_out:
-                self._shutdown_phase = 'interrupt_remaining_work'
-                await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
-            self._shutdown_phase = 'settle_gateway_runtime'
-            from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
-            self._shutdown_phase = 'finalize_agents_and_adapters'
-            await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
-            self._shutdown_phase = 'release_runtime_state'
-            await GatewayRunner._stop_release_runtime_state(self, ctx)
-            self._shutdown_phase = 'quiesce_and_close_session_dbs'
-            GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
-            self._shutdown_phase = 'persist_exit_state'
-            await GatewayRunner._stop_persist_exit_state(self, ctx)
+            from gateway.run_runtime import stop_gateway_teardown
+            await stop_gateway_teardown(self, ctx)
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False

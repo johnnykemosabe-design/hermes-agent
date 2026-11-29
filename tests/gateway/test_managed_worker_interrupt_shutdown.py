@@ -33,8 +33,8 @@ async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_clo
     db, authority = _authority(tmp_path, monkeypatch)
     # The actual finally removes the registry entry before close returns off-loop,
     # while the authority still owns the adopted worker for this generation.
-    process = subprocess.Popen([sys.executable, '-c', 'pass'], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = await asyncio.to_thread(subprocess.Popen, [sys.executable, '-c', 'pass'],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     worker = ManagedWorker(process)
     unrelated = ManagedWorker(SimpleNamespace())
     closing, release = threading.Event(), threading.Event()
