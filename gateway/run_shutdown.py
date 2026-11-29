@@ -2147,14 +2147,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             self._restart_requested = True
             self._restart_detached = detached_restart
             self._restart_via_service = service_restart
-        if self._stop_task is not None:
-            await self._stop_task
-            return
-        self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
-        started = getattr(self, "_stop_started", None)
-        if started is not None:
-            started.set()  # wake the owner even if teardown fails before _shutdown_event
-        await self._stop_task
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
+            started = getattr(self, "_stop_started", None)
+            if started is not None:
+                started.set()  # wake the owner even if teardown fails before _shutdown_event
+        try:
+            await asyncio.shield(self._stop_task)
+        except asyncio.CancelledError as exc:
+            if self._stop_task.cancelled():
+                raise RuntimeError('Gateway teardown cancelled') from exc
+            raise  # cancelling a caller never cancels the owned teardown
 
     async def wait_for_shutdown(self) -> None:
         """Wait for shutdown signal."""

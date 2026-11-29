@@ -24,7 +24,8 @@ def test_hard_interrupt_reaches_real_managed_worker(message):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_close(tmp_path, monkeypatch):
+@pytest.mark.parametrize('already_closed', [False, True])
+async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_close(tmp_path, monkeypatch, already_closed):
     from gateway import session_finite, session_managed_worker as managed
     from gateway.run_runtime import stop_authority_turns
     from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit
@@ -40,6 +41,8 @@ async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_clo
     close = worker.close
 
     def held_close():
+        if already_closed:
+            worker.closed.set()  # close()'s first operation, before its bounded joins
         closing.set()
         assert release.wait(10), 'test never released worker cleanup'
         close()
@@ -66,10 +69,11 @@ async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_clo
             assert await asyncio.to_thread(closing.wait, 5)
             assert authority._managed_workers == {}
             assert authority.adopted['s'][1] is worker
-            assert not worker.closed.is_set()
+            assert worker.closed.is_set() is already_closed
             assert stop_authority_turns(authority, in_process=True) == 1
-            assert worker.stop.is_set()
-            assert worker.commands.get_nowait() == {'type': 'stop'}
+            if not already_closed:
+                assert worker.stop.is_set()
+                assert worker.commands.get_nowait() == {'type': 'stop'}
             assert not unrelated.stop.is_set() and unrelated.commands.empty()
             release.set()
             await asyncio.wait_for(authority.sessions['s'].task, 5)

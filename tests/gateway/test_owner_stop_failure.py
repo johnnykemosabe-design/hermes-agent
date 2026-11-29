@@ -87,7 +87,41 @@ async def _no_drain(self, timeout, ctx):
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(monkeypatch):
+@pytest.mark.parametrize('cancel_before_begin', [False, True])
+async def test_cancelling_stop_caller_does_not_cancel_owned_teardown(monkeypatch, cancel_before_begin):
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def teardown(self):
+        entered.set()
+        await release.wait()
+        self._shutdown_event.set()
+
+    monkeypatch.setattr(GatewayRunner, '_stop_impl', teardown)
+    caller = asyncio.create_task(runner.stop())
+    if cancel_before_begin:
+        asyncio.get_running_loop().call_soon(caller.cancel)
+    else:
+        await asyncio.wait_for(entered.wait(), 5)
+        caller.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert not runner._stop_task.cancelled(), 'an observer cancelled the owned teardown'
+        await asyncio.wait_for(entered.wait(), 5)
+        release.set()
+        await asyncio.wait_for(runner.stop(), 5)
+        assert runner._shutdown_event.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(caller, runner._stop_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel_teardown', [False, True])
+async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(monkeypatch, cancel_teardown):
     import threading
     from gateway import run_bootstrap
     from hermes_constants import get_hermes_home
@@ -110,6 +144,8 @@ async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(
         stop_calls.append(asyncio.create_task(runner.stop()))
 
     async def fail_finalize(self, ctx):
+        if cancel_teardown:
+            raise asyncio.CancelledError()
         raise RuntimeError('synthetic finalize failure')
 
     monkeypatch.setattr(run_bootstrap, '_start_gateway_start_cron_and_housekeeping', start_owned_threads)
@@ -126,7 +162,8 @@ async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(
         assert runner.session_runtime_descriptor['state'] == 'failed'
         assert stopped.is_set() and all(not thread.is_alive() for thread in threads)
         assert await flush_runtime_status_async(timeout=2)
-        assert 'finalize_agents_and_adapters: RuntimeError' in read_runtime_status()['exit_reason']
+        error_name = 'CancelledError' if cancel_teardown else 'RuntimeError'
+        assert f'finalize_agents_and_adapters: {error_name}' in read_runtime_status()['exit_reason']
     finally:
         stopped.set()
         for thread in threads:

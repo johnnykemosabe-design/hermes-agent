@@ -366,7 +366,13 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
         else:
-            request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown')
+            try:
+                request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown')
+            except AuthorityRefusal as exc:
+                # execute_managed dropped its registry entry before close() returned, but
+                # the generation still owns this adopted object. Its task must still be joined.
+                if exc.reason != 'managed_worker_lost':
+                    raise
         signalled += 1
     return signalled
 
