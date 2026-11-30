@@ -15,6 +15,7 @@ import asyncio
 from contextlib import suppress
 import logging
 from pathlib import Path
+import sys
 import threading
 import uuid
 
@@ -366,7 +367,14 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
         else:
-            request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown')
+            try:
+                request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown')
+            except AuthorityRefusal as exc:
+                # execute_managed dropped its registry entry before close() returned, but
+                # the generation still owns this adopted object. Its task must still be joined.
+                if exc.reason not in ('managed_worker_lost', 'worker_control_backpressure'):
+                    raise
+                logger.debug('adopted managed Stop not queued (%s); the owner still joins it', exc.reason)
         signalled += 1
     return signalled
 
@@ -701,21 +709,103 @@ def publish_gateway_runtime_ready(runner):
     start_ready_hosted_services(runner)
 
 
+async def stop_gateway_teardown(runner, ctx):
+    """Ordered teardown phases, still inside _stop_impl's unchanged watchdog guard."""
+    from gateway.run import GatewayRunner
+    from gateway.run_shutdown import _effective_watchdog_leash, effective_stop_drain_timeout, logger
+
+    runner._shutdown_phase = 'begin_teardown'
+    await GatewayRunner._stop_begin_teardown(runner, ctx)
+    timeout = effective_stop_drain_timeout(runner)
+    if timeout < runner._restart_drain_timeout:
+        logger.warning(
+            "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
+            "timeout of %.0fs — launchd SIGKILLs past it",
+            timeout, runner._restart_drain_timeout, runner._launchd_exit_timeout_s,
+        )
+    runner._shutdown_phase = 'drain_active_work'
+    await GatewayRunner._stop_drain_active_work(runner, timeout, ctx)
+    if ctx.timed_out:
+        runner._shutdown_phase = 'interrupt_remaining_work'
+        await GatewayRunner._stop_interrupt_remaining_work(runner, ctx)
+    runner._shutdown_phase = 'settle_gateway_runtime'
+    await settle_gateway_runtime(runner, _effective_watchdog_leash(runner) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(runner))
+    runner._shutdown_phase = 'finalize_agents_and_adapters'
+    await GatewayRunner._stop_finalize_agents_and_adapters(runner, ctx)
+    runner._shutdown_phase = 'release_runtime_state'
+    await GatewayRunner._stop_release_runtime_state(runner, ctx)
+    runner._shutdown_phase = 'quiesce_and_close_session_dbs'
+    GatewayRunner._stop_quiesce_and_close_session_dbs(runner, timeout, ctx)
+    runner._shutdown_phase = 'persist_exit_state'
+    await GatewayRunner._stop_persist_exit_state(runner, ctx)
+
+
+async def _observe_gateway_stop(runner):
+    """Join teardown without letting cancellation of an observer cancel the owner's stop."""
+    task = runner._stop_task
+    try:
+        await asyncio.shield(task)
+    except (Exception, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError) and not task.cancelled():
+            raise  # the observer was cancelled, not teardown
+        phase = getattr(runner, '_shutdown_phase', 'starting_stop')
+        reason = f'Gateway shutdown failed in {phase}: {type(exc).__name__}'
+        runner.session_runtime_descriptor.update(state='failed', capabilities=[], shutdown_error=reason)
+        runner._running = False
+        runner._draining = True  # never reopen ingress after partial teardown
+        runner._exit_code = 1
+        runner._exit_with_failure = True
+        runner._exit_reason = reason
+        logger.error('%s', reason, exc_info=True)
+        try:
+            from gateway.status import flush_runtime_status_async
+            runner._update_runtime_status('degraded', reason)
+            if not await flush_runtime_status_async(timeout=2.0):
+                logger.warning('Timed out persisting failed shutdown status')
+        except Exception:
+            logger.warning('Could not persist failed shutdown status', exc_info=True)
+        # This exit skips final-cleanup, just like the watchdog's hard exit. Reuse its
+        # bounded, fenced foreground reclaim without importing new code during stop.
+        base = sys.modules.get('tools.environments.base')
+        if base is not None:
+            try:
+                base.kill_live_foreground_processes(now=True)
+            except Exception:
+                logger.warning('Could not reclaim failed-stop foreground commands', exc_info=True)
+        # Bootstrap's finally joins this same failed task, runs its shutdown tail, and exits
+        # nonzero. The thread watchdog remains the fallback if any part of that exit stalls.
+        raise
+
+
 async def wait_gateway_runtime(runner):
-    """A vanished interactive listener is fatal, not a healthy headless runtime."""
+    """A vanished listener or failed teardown is fatal, never a live draining owner."""
+    started = getattr(runner, '_stop_started', None)
+    if started is None:
+        started = runner._stop_started = asyncio.Event()
+    if getattr(runner, '_stop_task', None) is not None:
+        started.set()
+    stopping = asyncio.create_task(started.wait())
     shutdown = asyncio.create_task(runner.wait_for_shutdown())
     listener = runner.session_api.task
     try:
-        done, _ = await asyncio.wait({shutdown, listener}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait({shutdown, listener, stopping}, return_when=asyncio.FIRST_COMPLETED)
         if listener in done and not runner._draining:
             runner.session_runtime_descriptor.update(state='failed', capabilities=[])
             error = None if listener.cancelled() else listener.exception()
             raise RuntimeError('gateway session API stopped unexpectedly') from error
-        await shutdown
+        if getattr(runner, '_stop_task', None) is None and not shutdown.done():
+            # The listener may finish during drain before stop() starts. Keep observing its
+            # start notification, rather than falling back to the event-only wait again.
+            await asyncio.wait({shutdown, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        if getattr(runner, '_stop_task', None) is not None:
+            await _observe_gateway_stop(runner)
+        else:
+            await shutdown
     finally:
-        if not shutdown.done():
-            shutdown.cancel()
-        await asyncio.gather(shutdown, return_exceptions=True)
+        for task in (shutdown, stopping):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(shutdown, stopping, return_exceptions=True)
 
 
 # Shared bound for the drain's concurrent inbound stops (all adapters, all profiles).
@@ -745,7 +835,8 @@ async def drain_gateway_runtime(runner):
     if descriptor is None:
         return
     runner._draining = True
-    descriptor.update(state='draining', capabilities=[])
+    # Bootstrap repeats drain in its exit finally; never erase a failed-stop verdict.
+    descriptor.update(state='failed' if descriptor.get('state') == 'failed' else 'draining', capabilities=[])
     from gateway.drain_control import RESTART_WAIT_REASON
     if descriptor.get('drain_reason') == RESTART_WAIT_REASON:
         del descriptor['drain_reason']  # stopping now: no client attaches to answer anymore

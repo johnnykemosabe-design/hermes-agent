@@ -297,7 +297,8 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self):
+    def interrupt(self, message: str | None = None):
+        # Agent-compatible ABI; the owner's stop_cause, not this text, records shutdown intent.
         self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):

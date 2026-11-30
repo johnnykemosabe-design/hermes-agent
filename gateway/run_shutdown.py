@@ -2107,23 +2107,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
-            await GatewayRunner._stop_begin_teardown(self, ctx)
-            timeout = effective_stop_drain_timeout(self)
-            if timeout < self._restart_drain_timeout:
-                logger.warning(
-                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
-                    "timeout of %.0fs — launchd SIGKILLs past it",
-                    timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
-                )
-            await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
-            if ctx.timed_out:
-                await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
-            from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
-            await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
-            await GatewayRunner._stop_release_runtime_state(self, ctx)
-            GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
-            await GatewayRunner._stop_persist_exit_state(self, ctx)
+            from gateway.run_runtime import stop_gateway_teardown
+            await stop_gateway_teardown(self, ctx)
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False
@@ -2139,11 +2124,19 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             self._restart_requested = True
             self._restart_detached = detached_restart
             self._restart_via_service = service_restart
-        if self._stop_task is not None:
-            await self._stop_task
-            return
-        self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
-        await self._stop_task
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
+            started = getattr(self, "_stop_started", None)
+            if started is not None:
+                started.set()  # wake the owner even if teardown fails before _shutdown_event
+        if self._stop_task is asyncio.current_task():
+            raise RuntimeError('stop() re-entered from its own teardown')
+        try:
+            await asyncio.shield(self._stop_task)
+        except asyncio.CancelledError as exc:
+            if self._stop_task.cancelled():
+                raise RuntimeError('Gateway teardown cancelled') from exc
+            raise  # cancelling a caller never cancels the owned teardown
 
     async def wait_for_shutdown(self) -> None:
         """Wait for shutdown signal."""
