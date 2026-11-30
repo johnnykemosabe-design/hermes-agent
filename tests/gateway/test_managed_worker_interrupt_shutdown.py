@@ -24,8 +24,8 @@ def test_hard_interrupt_reaches_real_managed_worker(message):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('already_closed', [False, True])
-async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_close(tmp_path, monkeypatch, already_closed):
+@pytest.mark.parametrize('already_closed,full_queue', [(False, False), (True, False), (False, True)])
+async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_close(tmp_path, monkeypatch, already_closed, full_queue):
     from gateway import session_finite, session_managed_worker as managed
     from gateway.run_runtime import stop_authority_turns
     from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit
@@ -37,6 +37,13 @@ async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_clo
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     worker = ManagedWorker(process)
     unrelated = ManagedWorker(SimpleNamespace())
+    from gateway.session_authority import LiveSession, SessionAuthority
+    other = SessionAuthority(authority.runner, profile_id='other-profile', instance_id=authority.instance_id,
+                             epoch=authority.epoch, persistence=authority.persistence)
+    other.sessions['other-session'] = LiveSession(SimpleNamespace(), 'other-route')
+    other.sessions['other-session'].event_stream.execution['execution_generation'] = 7
+    other._managed_workers = {'other-session': unrelated}
+    other.adopt_agent('other-session', 7, unrelated)
     closing, release = threading.Event(), threading.Event()
     close = worker.close
 
@@ -70,10 +77,18 @@ async def test_shutdown_reaches_adopted_worker_after_registry_removal_during_clo
             assert authority._managed_workers == {}
             assert authority.adopted['s'][1] is worker
             assert worker.closed.is_set() is already_closed
+            if full_queue:
+                for _ in range(worker.commands.maxsize):
+                    worker.commands.put_nowait({'type': 'noop'})
             assert stop_authority_turns(authority, in_process=True) == 1
             if not already_closed:
                 assert worker.stop.is_set()
-                assert worker.commands.get_nowait() == {'type': 'stop'}
+                if full_queue:
+                    assert worker.commands.full()  # Stop is latched even when it cannot be queued.
+                else:
+                    assert worker.commands.get_nowait() == {'type': 'stop'}
+            assert other._managed_workers == {'other-session': unrelated}
+            assert other.adopted['other-session'] == (7, unrelated)
             assert not unrelated.stop.is_set() and unrelated.commands.empty()
             release.set()
             await asyncio.wait_for(authority.sessions['s'].task, 5)

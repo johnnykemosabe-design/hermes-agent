@@ -2129,6 +2129,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             started = getattr(self, "_stop_started", None)
             if started is not None:
                 started.set()  # wake the owner even if teardown fails before _shutdown_event
+        if self._stop_task is asyncio.current_task():
+            raise RuntimeError('stop() re-entered from its own teardown')
         try:
             await asyncio.shield(self._stop_task)
         except asyncio.CancelledError as exc:

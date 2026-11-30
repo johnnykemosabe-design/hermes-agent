@@ -13,7 +13,7 @@ from gateway.status import flush_runtime_status_async, read_runtime_status
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stop_before_wait', [False, True, 'listener_drained'])
+@pytest.mark.parametrize('stop_before_wait', [False, True, 'listener_drained', 'begin_raises'])
 async def test_owner_wait_observes_failed_teardown_and_keeps_watchdog_armed(monkeypatch, stop_before_wait):
     runner = GatewayRunner(GatewayConfig())
     runner._running = True
@@ -31,6 +31,8 @@ async def test_owner_wait_observes_failed_teardown_and_keeps_watchdog_armed(monk
     monkeypatch.setattr(runner, 'wait_for_shutdown', observe_shutdown)
 
     async def begin(self, ctx):
+        if stop_before_wait == 'begin_raises':
+            raise RuntimeError('synthetic teardown failure')
         ctx.started_at = time.monotonic()
         runner._running = False
         runner._draining = True
@@ -69,7 +71,8 @@ async def test_owner_wait_observes_failed_teardown_and_keeps_watchdog_armed(monk
         assert await flush_runtime_status_async(timeout=2)
         status = read_runtime_status()
         assert status['gateway_state'] == 'degraded'
-        assert 'settle_gateway_runtime' in status['exit_reason']
+        phase = 'begin_teardown' if stop_before_wait == 'begin_raises' else 'settle_gateway_runtime'
+        assert phase in status['exit_reason']
         assert 'RuntimeError' in status['exit_reason']
     finally:
         for task in (waiter, stop, runner.session_api.task):
@@ -120,8 +123,82 @@ async def test_cancelling_stop_caller_does_not_cancel_owned_teardown(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_cancelling_runtime_wait_does_not_cancel_stop_or_record_failure(monkeypatch):
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+    runner._exit_with_failure = False
+    descriptor = {'state': 'draining', 'capabilities': []}
+    runner.session_runtime_descriptor = descriptor.copy()
+    entered, observing, release, listener_gate = (asyncio.Event() for _ in range(4))
+    runner.session_api = SimpleNamespace(task=asyncio.create_task(listener_gate.wait()))
+    observe = run_runtime._observe_gateway_stop
+
+    async def observe_stop(owner):
+        observing.set()
+        await observe(owner)
+
+    async def teardown(self):
+        self._draining = True
+        self._running = False
+        entered.set()
+        await release.wait()
+        self._shutdown_event.set()
+
+    monkeypatch.setattr(GatewayRunner, '_stop_impl', teardown)
+    monkeypatch.setattr(run_runtime, '_observe_gateway_stop', observe_stop)
+    caller = asyncio.create_task(runner.stop())
+    waiter = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        waiter = asyncio.create_task(run_runtime.wait_gateway_runtime(runner))
+        await asyncio.wait_for(observing.wait(), 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not runner._stop_task.cancelled(), 'runtime waiter cancelled the owned teardown'
+        assert not runner._stop_task.done(), 'teardown must still be waiting for its release'
+        assert runner.session_runtime_descriptor == descriptor
+        assert runner._exit_code is None and not runner._exit_with_failure
+        assert runner._exit_reason is None
+        runner._update_runtime_status.assert_not_called()
+        release.set()
+        await asyncio.wait_for(caller, 5)
+        assert runner._shutdown_event.is_set()
+    finally:
+        release.set()
+        runner.session_api.task.cancel()
+        await asyncio.gather(*(t for t in (waiter, caller, runner._stop_task, runner.session_api.task)
+                               if t is not None), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reentrant_stop_refuses_to_await_its_own_teardown(monkeypatch):
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+
+    async def teardown(self):
+        await self.stop()
+
+    monkeypatch.setattr(GatewayRunner, '_stop_impl', teardown)
+    caller = asyncio.create_task(runner.stop())
+    try:
+        with pytest.raises(RuntimeError, match='stop.*re-entered from its own teardown'):
+            await asyncio.wait_for(asyncio.shield(caller), 5)
+    finally:
+        for task in (caller, runner._stop_task):
+            task.cancel()
+        await asyncio.gather(caller, runner._stop_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('cancel_teardown', [False, True])
 async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(monkeypatch, cancel_teardown):
+    await _bootstrap_failed_stop(monkeypatch, cancel_teardown)
+
+
+async def _bootstrap_failed_stop(monkeypatch, cancel_teardown, *, phase='finalize_agents_and_adapters'):
     import threading
     from gateway import run_bootstrap
     from hermes_constants import get_hermes_home
@@ -143,16 +220,19 @@ async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(
         owners.append(runner)
         stop_calls.append(asyncio.create_task(runner.stop()))
 
-    async def fail_finalize(self, ctx):
+    async def fail_finalize(*args, **kwargs):
         if cancel_teardown:
             raise asyncio.CancelledError()
         raise RuntimeError('synthetic finalize failure')
 
     monkeypatch.setattr(run_bootstrap, '_start_gateway_start_cron_and_housekeeping', start_owned_threads)
     monkeypatch.setattr(run_runtime, 'publish_gateway_runtime_ready', stop_after_ready)
-    monkeypatch.setattr(GatewayRunner, '_stop_finalize_agents_and_adapters', fail_finalize)
+    if phase == 'settle_gateway_runtime':
+        monkeypatch.setattr(run_runtime, phase, fail_finalize)
+    else:
+        monkeypatch.setattr(GatewayRunner, '_stop_finalize_agents_and_adapters', fail_finalize)
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(120):
             with pytest.raises(SystemExit) as verdict:
                 await run_bootstrap.start_gateway(GatewayConfig())
         assert verdict.value.code == 1
@@ -163,9 +243,42 @@ async def test_bootstrap_exits_nonzero_after_failed_stop_without_shutdown_event(
         assert stopped.is_set() and all(not thread.is_alive() for thread in threads)
         assert await flush_runtime_status_async(timeout=2)
         error_name = 'CancelledError' if cancel_teardown else 'RuntimeError'
-        assert f'finalize_agents_and_adapters: {error_name}' in read_runtime_status()['exit_reason']
+        assert f'{phase}: {error_name}' in read_runtime_status()['exit_reason']
     finally:
         stopped.set()
         for thread in threads:
             thread.join(timeout=2)
         await asyncio.gather(*stop_calls, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+async def test_failed_stop_reclaims_foreground_process_group_before_bootstrap_exit(monkeypatch):
+    import os
+    import signal
+    import subprocess
+    from tools.environments import base
+    from tools.environments.local import LocalEnvironment
+
+    # No test may signal another test's foreground commands or retain the exit fence.
+    monkeypatch.setattr(base, '_live_foreground', {})
+    monkeypatch.setattr(base, '_exit_fenced', False)
+    monkeypatch.setattr(base, '_spawns_in_flight', 0)
+    process = await asyncio.to_thread(subprocess.Popen, ['/bin/sleep', '300'], start_new_session=True)
+    unrelated = await asyncio.to_thread(subprocess.Popen, ['/bin/sleep', '300'], start_new_session=True)
+    try:
+        assert os.getpgid(process.pid) == process.pid != os.getpgrp()
+        assert base._enter_foreground_spawn()
+        assert not base._leave_foreground_spawn(LocalEnvironment.__new__(LocalEnvironment), process)
+        await _bootstrap_failed_stop(monkeypatch, False, phase='settle_gateway_runtime')
+        # The helper has verified SystemExit(1), the unset shutdown event and armed watchdog.
+        assert await asyncio.to_thread(process.wait, timeout=5) == -signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+        assert unrelated.poll() is None, 'failed-stop reclaim killed unregistered work'
+    finally:
+        for child in (process, unrelated):
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=5)
+        base._live_foreground.pop(id(process), None)

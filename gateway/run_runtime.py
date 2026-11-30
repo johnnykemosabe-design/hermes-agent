@@ -15,6 +15,7 @@ import asyncio
 from contextlib import suppress
 import logging
 from pathlib import Path
+import sys
 import threading
 import uuid
 
@@ -371,8 +372,9 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
             except AuthorityRefusal as exc:
                 # execute_managed dropped its registry entry before close() returned, but
                 # the generation still owns this adopted object. Its task must still be joined.
-                if exc.reason != 'managed_worker_lost':
+                if exc.reason not in ('managed_worker_lost', 'worker_control_backpressure'):
                     raise
+                logger.debug('adopted managed Stop not queued (%s); the owner still joins it', exc.reason)
         signalled += 1
     return signalled
 
@@ -762,6 +764,14 @@ async def _observe_gateway_stop(runner):
                 logger.warning('Timed out persisting failed shutdown status')
         except Exception:
             logger.warning('Could not persist failed shutdown status', exc_info=True)
+        # This exit skips final-cleanup, just like the watchdog's hard exit. Reuse its
+        # bounded, fenced foreground reclaim without importing new code during stop.
+        base = sys.modules.get('tools.environments.base')
+        if base is not None:
+            try:
+                base.kill_live_foreground_processes(now=True)
+            except Exception:
+                logger.warning('Could not reclaim failed-stop foreground commands', exc_info=True)
         # Bootstrap's finally joins this same failed task, runs its shutdown tail, and exits
         # nonzero. The thread watchdog remains the fallback if any part of that exit stalls.
         raise
