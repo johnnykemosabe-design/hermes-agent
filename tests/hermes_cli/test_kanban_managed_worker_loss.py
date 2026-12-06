@@ -453,3 +453,35 @@ def test_classified_wave_preserves_phase_and_task_retry_override(board, phase, e
     for index in range(4):
         assert board.state(f't_phase_{index}')['status'] == (expected_failures or expected)
         assert board.state(f't_phase_{index}')['consecutive_failures'] == 1
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_classified_timeout_cannot_escape_failure_budget_through_stale_reclaim(board, bound):
+    tid = 't_stale_timeout'
+    run = board.running(tid, heartbeat_age=7200, dead_seconds=7200)
+    row = board.state(tid)
+    if bound:
+        board.event(tid, run, 'worker_bound', {'pid': row['worker_pid'], 'started_at': FINGERPRINT}, NOW - 7100)
+    board.event(tid, run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': row['worker_pid'], 'bound': bound, 'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 7000)
+    board.conn.commit()
+    kbd.dispatch_once(board.conn, max_spawn=0, stale_timeout_seconds=60)
+    assert board.run(run)['outcome'] == 'crashed'
+    assert board.state(tid)['consecutive_failures'] == 1
+    assert board.state(tid)['status'] == 'ready'
+
+
+def test_classified_adoption_timeout_waits_for_reserved_unbound_interpreter(board):
+    tid = 't_reserved_alive'
+    run = board.running(tid)
+    row = board.state(tid)
+    board.event(tid, run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': psutil.Process().pid, 'bound': False, 'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    assert board.state(tid)['status'] == 'running'
+    assert board.state(tid)['consecutive_failures'] == 0

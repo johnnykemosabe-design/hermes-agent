@@ -274,14 +274,24 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
     if classified_receipt_timeout(conn, task_id):
+        # Leave *all* classified losses to crash accounting, including stale-heartbeat
+        # and expired-claim paths that otherwise requeue without charging a failure.
+        if not crash_sweep:
+            return True
         # Retrying this category is not proof that an unknown operation had no effect.
         # Require the exact old admission settled AND every recorded interpreter gone;
         # do not use the generic bound-interpreter-gone bypass for an unresolved timeout.
         admission = _admission_row(_owner_receipt(conn, task_id))
-        row = conn.execute('SELECT worker_pid, worker_started_at FROM tasks WHERE id=?', (task_id,)).fetchone()
+        row = conn.execute('SELECT worker_pid, worker_started_at, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
         from hermes_cli.kanban_db_dispatch import _worker_alive
         pids = _run_worker_pids(conn, row, task_id)
-        return (admission is None or admission[0] != 'terminal' or not pids
+        # Adoption can fail before worker_bound. The owner's loss event is then
+        # the only record of the reserved interpreter; PID existence is a hold,
+        # never permission to signal a process whose birth was not recorded.
+        reserved_pid = _latest_run_event(conn, task_id, 'worker_lost').get('pid')
+        if type(reserved_pid) is int and reserved_pid > 0:
+            pids.append((reserved_pid, None))
+        return (not _host_local_lock(row['claim_lock']) or admission is None or admission[0] != 'terminal' or not pids
                 or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids))
     if not owner_reclaim_paused(conn, task_id):
         return False

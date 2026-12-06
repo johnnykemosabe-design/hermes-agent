@@ -142,3 +142,33 @@ async def test_retirement_during_off_loop_leg_refuses_before_writing(route, leg,
         await _request(route, connection, "A")
     assert refused.value.reason == "runtime_retired"
     assert store.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route', ['adopt', 'persist', 'child', 'delegation'])
+@pytest.mark.parametrize('refused', [False, True])
+async def test_every_authenticated_receipt_route_records_timeout_evidence(route, refused, store, monkeypatch):
+    from gateway.worker_receipts.failure import verified_category
+    connection = _connection()
+    operation, params = _params(route, 'A')
+    scope = {key: params[key] for key in ('session_id', 'execution_id', 'generation', 'pid', 'birth')}
+    worker = types.SimpleNamespace(worker=(4242, 1.0), receipt_scope=scope)
+    connection.authority._managed_workers = {'s': worker}
+    monkeypatch.setattr(session_worker, '_claim', lambda *args: 'claim')
+
+    def verify(*args):
+        if refused:
+            raise AuthorityRefusal('permission_denied')
+
+    monkeypatch.setattr(session_worker, '_verify', verify)
+    if refused:
+        with pytest.raises(AuthorityRefusal):
+            await session_worker.worker_request(connection, 'ref', params, operation=operation)
+        assert not hasattr(worker, 'receipt_request')
+        assert store.writes == []
+    else:
+        await session_worker.worker_request(connection, 'ref', params, operation=operation)
+        frame = {'type': 'error', 'reason': 'managed_worker_failed',
+                 'failure_category': 'worker_receipt_transport_timeout',
+                 'receipt_request': {'method': 'worker.' + operation, 'sequence': params.get('sequence')}}
+        assert verified_category(worker, scope, frame) == 'worker_receipt_transport_timeout'

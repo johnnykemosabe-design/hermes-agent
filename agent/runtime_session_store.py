@@ -18,7 +18,8 @@ import sys
 import threading
 import time
 from hermes_dir_acl import make_user_dir
-from agent.runtime_session.deadline import bounded_lock, receipt_deadline, remaining
+from agent.memory_provider import spawn_context_thread
+from agent.runtime_session.deadline import bounded_lock, bounded_send, receipt_deadline, remaining
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ class _OwnerLink:
 
     def send(self, request_id, message):
         self.awaiting = request_id
-        self.ws.send(message)
+        bounded_send(self.ws.send, message, WorkerReceiptTimeout)
 
     def receive(self, timeout):
         try:
@@ -214,8 +215,14 @@ class WorkerRPC:
     def _drop(self):
         link, self.link = self.link, None
         if link is not None:
-            with contextlib.suppress(OSError):  # a broken socket is already gone
-                link.ws.close()
+            def close():
+                with contextlib.suppress(OSError):  # a broken socket is already gone
+                    link.ws.close()
+            if receipt_deadline.get() is None:
+                close()
+            else:
+                # Never spend lease authority on the library's close handshake.
+                spawn_context_thread(close, name='worker-rpc-close').start()
 
     def close(self):
         with self.lock:
@@ -249,7 +256,11 @@ class WorkerRPC:
                     link = self._connection()
                     link.send(request_id, message)
                 try:
+                    if remaining(_worker_rpc_patience_s()) <= 0:
+                        raise WorkerReceiptTimeout('worker_receipt_timeout')
                     response = link.receive(remaining(_worker_rpc_patience_s()))
+                    if remaining(_worker_rpc_patience_s()) <= 0:
+                        raise WorkerReceiptTimeout('worker_receipt_timeout')
                 except WorkerReceiptTimeout as exc:
                     # Only the receive of an already-sent request supplies this proof.
                     exc.receipt_request = {'method': method, 'sequence': params.get('sequence')}

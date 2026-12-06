@@ -48,12 +48,12 @@ def worker_error_fields(exc):
 
 def observe_request(authority, params, method):
     """After claim verification, retain ONE request on its managed handle (no global cache)."""
-    worker = getattr(authority, '_managed_workers', {}).get(params['session_id'])
+    # Compression can move the physical session while the authenticated execution
+    # and managed handle stay rooted at the admission's original session.
+    worker = next((worker for worker in getattr(authority, '_managed_workers', {}).values()
+                   if (scope := getattr(worker, 'receipt_scope', None)) is not None
+                   and all(params.get(k) == scope.get(k) for k in ('execution_id', 'generation', 'pid', 'birth'))), None)
     if worker is None:
-        return
-    scope = getattr(worker, 'receipt_scope', None)
-    if scope is None or any(params.get(k) != scope.get(k) for k in (
-            'session_id', 'execution_id', 'generation', 'pid', 'birth')):
         return
     request = _parse_request({'method': method, 'sequence': params.get('sequence')})
     if request is not None:

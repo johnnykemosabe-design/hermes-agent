@@ -52,3 +52,14 @@ def test_owner_requires_its_own_exact_request_and_elapsed_deadline(monkeypatch, 
     assert failure.verified_category(SimpleNamespace(), scope, frame) is None
     failure.observe_request(authority, params | {'pid': 456}, method)
     assert failure.verified_category(worker, scope, frame) == 'worker_receipt_transport_timeout'
+
+
+def test_verified_compression_child_receipt_matches_original_execution():
+    scope = dict(session_id='parent', execution_id='e', generation=7, pid=123, birth=10.0)
+    worker = SimpleNamespace(worker=(123, 10.0), receipt_scope=scope)
+    authority = SimpleNamespace(_managed_workers={'parent': worker})
+    failure.observe_request(authority, scope | {'session_id': 'compression-child', 'sequence': 5}, 'worker.persist')
+    frame = {'type': 'error', 'reason': 'managed_worker_failed',
+             'failure_category': 'worker_receipt_transport_timeout',
+             'receipt_request': {'method': 'worker.persist', 'sequence': 5}}
+    assert failure.verified_category(worker, scope, frame) == 'worker_receipt_transport_timeout'

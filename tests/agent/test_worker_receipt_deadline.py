@@ -131,3 +131,65 @@ def test_four_assignments_hold_ack_after_native_commit_without_duplicate_effects
             for index in range(4):
                 rows = transcript_rows(owner, f'assignment-{index}')
                 assert len(rows) == (1 if index % 2 == i else 0)
+
+
+def test_renewal_cannot_accept_success_queued_after_send_outlives_authority(tmp_path, clock):
+    rpc = runtime.WorkerRPC(tmp_path)
+
+    class SlowSend(DelayedLink):
+        def send(self, request_id, message):
+            super().send(request_id, message)
+            clock.now += 4
+
+    rpc.link = SlowSend(clock, 0)
+    store = runtime.RuntimeSessionStore(rpc, {'session_id': 's'}, tmp_path / 'outbox')
+    try:
+        with pytest.raises(runtime.WorkerReceiptTimeout):
+            store.refresh_session_turn_lease('s', 'holder', patience_s=3)
+    finally:
+        store._outbox_owner.close()
+        rpc.close()
+
+
+def test_lease_deadline_bounds_a_blocked_transport_send():
+    import threading
+    import time
+    from agent.runtime_session.deadline import receipt_deadline
+    release, finished = threading.Event(), threading.Event()
+
+    def send(message):
+        release.wait(10)
+        finished.set()
+
+    link = object.__new__(runtime._OwnerLink)
+    link.ws = SimpleNamespace(send=send)
+    token = receipt_deadline.set(time.monotonic() + 0.05)
+    try:
+        with pytest.raises(runtime.WorkerReceiptTimeout):
+            link.send(1, '{}')
+    finally:
+        receipt_deadline.reset(token)
+        release.set()
+        assert finished.wait(10)
+
+
+def test_lease_failure_does_not_wait_for_a_close_handshake(tmp_path):
+    import threading
+    import time
+    from agent.runtime_session.deadline import receipt_deadline
+    release, finished = threading.Event(), threading.Event()
+
+    def close():
+        release.wait(10)
+        finished.set()
+
+    rpc = runtime.WorkerRPC(tmp_path)
+    rpc.link = SimpleNamespace(ws=SimpleNamespace(close=close))
+    token = receipt_deadline.set(time.monotonic() - 1)
+    try:
+        rpc._drop()
+        assert not finished.is_set()
+    finally:
+        receipt_deadline.reset(token)
+        release.set()
+        assert finished.wait(10)
