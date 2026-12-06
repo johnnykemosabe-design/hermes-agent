@@ -152,7 +152,7 @@ def _run_worker_pids(conn, task_row, task_id):
     return [(int(pid), fingerprint) for pid, fingerprint in recorded if pid]
 
 
-def owner_attempt_provably_over(conn, task_id) -> bool:
+def owner_attempt_provably_over(conn, task_id, *, bound_ok=False) -> bool:
     """True when an unresolved owner receipt cannot still be executing this attempt.
 
     ``owner_reclaim_paused`` is about effects: an admission that may still be in flight is
@@ -162,7 +162,8 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     asks the question that matters — can anything still be executing this attempt? — from
     evidence the board already keeps:
 
-      * the run never bound an interpreter (a bound run is the crash sweep's to book);
+      * the run never bound an interpreter, unless the classified crash sweep explicitly
+        permits a bound run (other paths leave bound runs to the crash sweep);
       * every worker pid recorded for the run (``tasks.worker_pid``, its ``spawned`` and
         ``worker_bound`` events) is dead or recycled;
       * and the owner's own admission is SETTLED (``status='terminal'``) with at least one
@@ -180,7 +181,7 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _worker_alive
-    if _latest_run_event(conn, task_id, 'worker_bound'):
+    if not bound_ok and _latest_run_event(conn, task_id, 'worker_bound'):
         return False  # a bound run is the crash sweep's to book (bound_interpreter_gone)
     receipt = _owner_receipt(conn, task_id)
     if receipt is None:
@@ -293,6 +294,11 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     run that never bound one is released by any path once ``owner_attempt_provably_over``:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
+
+    A classified receipt loss is held from all other reclaim paths; the crash sweep alone
+    charges it after the recorded pids are dead and admission is terminal, or the owner's
+    attempt is provably over. That proof also admits a bound interpreter when its local
+    claim lapsed, its heartbeat is stale, and its owner is gone. A live claim still holds.
     """
     if classified_receipt_timeout(conn, task_id):
         # Let the crash sweep charge classified losses; never let stale reclaim evade the budget.
@@ -307,7 +313,7 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
             pids.append((reserved_pid, None))
         if not _host_local_lock(row['claim_lock']) or not pids or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
             return True
-        if owner_attempt_provably_over(conn, task_id):
+        if owner_attempt_provably_over(conn, task_id, bound_ok=True):
             return False  # only the crash sweep may charge a classified loss
         return admission is None or admission[0] != 'terminal'
     if not owner_reclaim_paused(conn, task_id):

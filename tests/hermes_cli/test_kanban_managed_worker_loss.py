@@ -493,14 +493,20 @@ def test_classified_loss_waits_for_settlement_even_when_interpreter_is_dead(boar
     assert kb.claim_task(board.conn, tid, claimer=f'{HOST}:retry') is None
 
 
+@pytest.mark.parametrize('bound', [False, True], ids=['unbound', 'bound'])
 @pytest.mark.parametrize('admission', [('unknown', None), None], ids=['unknown', 'unreadable'])
-def test_classified_loss_with_dead_owner_and_expired_claim_is_charged(board, admission):
+def test_classified_loss_with_dead_owner_and_expired_claim_is_charged(board, admission, bound):
     run = board.running('t_abandoned', admission=admission, claim_expires_in=CLAIM_LAPSED,
                         heartbeat_age=7200)
     row = board.state('t_abandoned')
+    interp = _absent_pid(base=3_970_000)
+    if bound:
+        board.event('t_abandoned', run, 'worker_bound', {
+            'pid': interp, 'claim_lock': row['claim_lock'], 'started_at': FINGERPRINT,
+        }, NOW - 100)
     board.event('t_abandoned', run, 'worker_lost', {
         'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
-        'pid': row['worker_pid'], 'bound': False,
+        'pid': interp if bound else row['worker_pid'], 'bound': bound,
         'failure_category': 'worker_receipt_transport_timeout',
     }, NOW - 90)
     board.conn.commit()
