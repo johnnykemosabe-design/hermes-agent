@@ -1019,6 +1019,7 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    receipt_transport_timeout: bool = False
 
     @property
     def run_outcome(self) -> str:
@@ -1222,7 +1223,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
-        fp_counts[fp] = fp_counts.get(fp, 0) + 1
+        fp_counts[fp] = fp_counts.get(fp, 0) + int(not dead.receipt_transport_timeout)
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
         if dead.protocol_violation:
@@ -1270,7 +1271,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            is_systemic = not dead.receipt_transport_timeout and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.

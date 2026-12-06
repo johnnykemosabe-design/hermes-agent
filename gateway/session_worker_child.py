@@ -50,6 +50,8 @@ async def worker_child_request(connection, ref, params):
     await asyncio.to_thread(_verify, connection, ref, params, claim)
     require_serving(connection.authority)
     authority = connection.authority
+    from gateway.worker_receipts.failure import observe_request
+    observe_request(authority, params, 'worker.persist')
     workers = authority_persistence(authority).worker_executions
 
     def reserve():
