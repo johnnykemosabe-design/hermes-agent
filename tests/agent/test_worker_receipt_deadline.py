@@ -90,6 +90,46 @@ def test_renewal_over_75s_fails_closed_with_classified_receipt_and_no_resend(tmp
         store._outbox_owner.close()
 
 
+@pytest.mark.parametrize('reply_delay, succeeds', [(10, True), (76, False)],
+                         ids=['70s-queue-10s-receipt', '70s-queue-stalled-receipt'])
+def test_renewal_queue_wait_does_not_spend_receipt_budget(tmp_path, clock, monkeypatch, reply_delay, succeeds):
+    from contextlib import contextmanager
+    from agent.runtime_session import deadline
+
+    queue_entries = []
+
+    @contextmanager
+    def queued_lock(lock, timeout_error):
+        queue_entries.append(lock)
+        if len(queue_entries) == 1:
+            clock.now += 70  # A prior append occupies the store; the lease still has authority.
+        yield
+
+    monkeypatch.setattr(runtime, 'bounded_lock', queued_lock)
+    monkeypatch.setattr(deadline, 'time', runtime.time)
+    rpc = runtime.WorkerRPC(tmp_path)
+    link = rpc.link = DelayedLink(clock, reply_delay)
+    store = runtime.RuntimeSessionStore(rpc, {'session_id': 's'}, tmp_path / 'outbox')
+    try:
+        if succeeds:
+            assert store.refresh_session_turn_lease('s', 'holder', patience_s=225) is True
+            assert clock.now == 1080
+            assert store.journal['pending'] == []
+        else:
+            with pytest.raises(runtime.WorkerReceiptTimeout) as lost:
+                store.refresh_session_turn_lease('s', 'holder', patience_s=225)
+            assert clock.now == 1145
+            assert lost.value.receipt_request == {'method': 'worker.persist', 'sequence': 1}
+            assert store.journal['pending'][0]['sequence'] == 1
+            with pytest.raises(runtime.WorkerPersistenceError):
+                store.flush_token_counts()
+        assert len(link.sent) == 1  # neither late receipt nor retry can resend an unknown effect
+        assert link.waits == [75]
+    finally:
+        store._outbox_owner.close()
+        rpc.close()
+
+
 @pytest.mark.parametrize('delay', [10, 30])
 @pytest.mark.parametrize('method, operation', [
     ('worker.adopt', None), ('worker.persist', 'transcript.append'),
