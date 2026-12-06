@@ -493,6 +493,50 @@ def test_classified_loss_waits_for_settlement_even_when_interpreter_is_dead(boar
     assert kb.claim_task(board.conn, tid, claimer=f'{HOST}:retry') is None
 
 
+@pytest.mark.parametrize('admission', [('unknown', None), None], ids=['unknown', 'unreadable'])
+def test_classified_loss_with_dead_owner_and_expired_claim_is_charged(board, admission):
+    run = board.running('t_abandoned', admission=admission, claim_expires_in=CLAIM_LAPSED,
+                        heartbeat_age=7200)
+    row = board.state('t_abandoned')
+    board.event('t_abandoned', run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': row['worker_pid'], 'bound': False,
+        'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    assert board.state('t_abandoned')['status'] == 'ready'
+    assert board.state('t_abandoned')['consecutive_failures'] == 1
+    assert board.run(run)['outcome'] == 'crashed'
+    events = [r['kind'] for r in board.conn.execute(
+        "SELECT kind FROM task_events WHERE task_id='t_abandoned' AND run_id=?", (run,))]
+    assert 'crashed' in events
+    payload = json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='crashed'", (row['id'],)).fetchone()[0])
+    assert payload['failure_category'] == 'worker_receipt_transport_timeout'
+
+
+def test_classified_loss_without_pid_receipt_is_charged_after_expiry(board):
+    run = board.running('t_no_pid', record_worker_pid=False, claim_expires_in=CLAIM_LAPSED)
+    row = board.state('t_no_pid')
+    board.event('t_no_pid', run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': _absent_pid(), 'bound': False,
+        'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    assert board.state('t_no_pid')['status'] == 'ready'
+    assert board.state('t_no_pid')['consecutive_failures'] == 1
+    assert board.run(run)['outcome'] == 'crashed'
+    events = [r['kind'] for r in board.conn.execute(
+        "SELECT kind FROM task_events WHERE task_id='t_no_pid' AND run_id=?", (run,))]
+    assert 'crashed' in events
+    payload = json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='crashed'", (row['id'],)).fetchone()[0])
+    assert payload['failure_category'] == 'worker_receipt_transport_timeout'
+
+
 @pytest.mark.parametrize('phase,expected', [('build', 'ready'), ('review', 'review')])
 @pytest.mark.parametrize('limit,expected_failures', [(1, 'blocked'), (3, None)])
 def test_classified_wave_preserves_phase_and_task_retry_override(board, phase, expected, limit, expected_failures):

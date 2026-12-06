@@ -445,14 +445,20 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)
-        # The caller passes remaining lease authority, not SQLite's shorter write patience.
-        budget = _worker_rpc_patience_s() if patience_s is None else min(_worker_rpc_patience_s(), patience_s)
-        token = receipt_deadline.set(time.monotonic() + max(0.0, budget))
+        # Queue behind another store operation only while the lease is authoritative.
+        # Once admitted, the original owner receipt gets its own bounded wait.
+        authority_budget = _worker_rpc_patience_s() if patience_s is None else patience_s
+        token = receipt_deadline.set(time.monotonic() + max(0.0, authority_budget))
         try:
             with bounded_lock(self.lock, WorkerReceiptTimeout):
-                if remaining(budget) <= 0:
+                authority_left = remaining(float('inf'))
+                if authority_left <= 0:
                     raise WorkerReceiptTimeout('worker_receipt_timeout')
-                return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+                receipt_token = receipt_deadline.set(time.monotonic() + min(_worker_rpc_patience_s(), authority_left))
+                try:
+                    return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+                finally:
+                    receipt_deadline.reset(receipt_token)
         finally:
             receipt_deadline.reset(token)
 

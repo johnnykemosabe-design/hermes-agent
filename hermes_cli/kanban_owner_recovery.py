@@ -1,8 +1,29 @@
-"""Read-only canonical admission fences for dispatcher reclaim paths."""
+"""Owner-admission fences and dead-worker booking shared with the dispatcher."""
+from dataclasses import dataclass
+from typing import Optional
 import json
 from pathlib import Path
 import time
 import psutil
+
+@dataclass
+class _DeadWorker:
+    """How the dispatcher should book one dead worker."""
+
+    kind: str
+    code: Optional[int]
+    error_text: str
+    event_kind: str
+    event_payload: dict
+    protocol_violation: bool = False
+    rate_limited: bool = False
+    terminal_provider: bool = False
+    """The provider rejected the worker's credential/model — trip on this occurrence."""
+    receipt_transport_timeout: bool = False
+
+    @property
+    def run_outcome(self) -> str:
+        return "rate_limited" if self.rate_limited else "crashed"
 
 
 def _owner_receipt(conn, task_id):
@@ -284,8 +305,11 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
         reserved_pid = _latest_run_event(conn, task_id, 'worker_lost').get('pid')
         if type(reserved_pid) is int and reserved_pid > 0:
             pids.append((reserved_pid, None))
-        return (not _host_local_lock(row['claim_lock']) or admission is None or admission[0] != 'terminal' or not pids
-                or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids))
+        if not _host_local_lock(row['claim_lock']) or not pids or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
+            return True
+        if owner_attempt_provably_over(conn, task_id):
+            return False  # only the crash sweep may charge a classified loss
+        return admission is None or admission[0] != 'terminal'
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
