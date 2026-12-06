@@ -57,7 +57,7 @@ def owner(monkeypatch, tmp_path):
     import hermes_cli.gateway_runtime_discovery as discovery
 
     state = SimpleNamespace(connections=0, tickets=0, requests=[], drop=None, closed=threading.Event(),
-                            pongs=[], flooded=threading.Event(), relay=None, live=None)
+                            pongs=[], flooded=threading.Event(), relay=None, live=None, delay=0)
 
     def handler(ws):
         state.connections += 1
@@ -66,6 +66,8 @@ def owner(monkeypatch, tmp_path):
         for raw in ws:
             request = json.loads(raw)
             state.requests.append(request['method'])
+            if state.delay:
+                state.relay.stall(state.delay)
             if state.drop == 'before_reply':
                 break
             if request['method'] == 'stall':
@@ -271,3 +273,27 @@ def test_an_owner_error_reply_keeps_the_connection_for_the_next_call(owner, tmp_
     assert rpc('worker.persist') == {'n': 2}
     assert owner.requests == ['fail', 'worker.persist']
     assert (owner.connections, owner.tickets) == (1, 1)
+
+
+@pytest.mark.parametrize('seconds', [10, 30])
+@pytest.mark.parametrize('method', ['worker.adopt', 'worker.persist'])
+def test_four_profile_workers_wait_for_the_original_delayed_loopback_reply(owner, tmp_path, seconds, method):
+    from concurrent.futures import ThreadPoolExecutor
+    from agent.runtime_session_store import WorkerRPC
+    # Open all four authenticated transports before holding their reply direction;
+    # otherwise a global relay stall would test the 5s handshake, not a sent RPC.
+    ready = threading.Barrier(4, action=lambda: setattr(owner, 'delay', seconds))
+
+    def assignment(index):
+        rpc = WorkerRPC(tmp_path / f'profile-{index % 2}')
+        try:
+            assert rpc('warmup', assignment=index)['assignment'] == index
+            ready.wait(timeout=30)
+            return rpc(method, assignment=index)['assignment']
+        finally:
+            rpc.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sorted(pool.map(assignment, range(4))) == [0, 1, 2, 3]
+    assert owner.requests == ['warmup'] * 4 + [method] * 4
+    assert owner.connections == 4

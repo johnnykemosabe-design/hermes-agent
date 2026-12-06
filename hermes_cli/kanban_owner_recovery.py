@@ -215,6 +215,18 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+def classified_receipt_timeout(conn, task_id, lost=None):
+    """The owner's allowlisted category on this exact attempt, never worker output text."""
+    from gateway.worker_receipts.failure import RECEIPT_TRANSPORT_TIMEOUT
+    if lost is None:
+        lost = _latest_run_event(conn, task_id, 'worker_lost')
+    claim = conn.execute('SELECT claim_lock, current_run_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+    return (claim is not None and lost.get('claim_lock') == claim['claim_lock']
+            and lost.get('run_id') == claim['current_run_id']
+            and lost.get('reason') == 'managed_worker_failed'
+            and lost.get('failure_category') == RECEIPT_TRANSPORT_TIMEOUT)
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
@@ -230,6 +242,11 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.event_payload["attempt_note"] = note
     if lost:
         dead.event_payload["worker_lost"] = lost
+        if classified_receipt_timeout(conn, task_id, lost):
+            from gateway.worker_receipts.failure import RECEIPT_TRANSPORT_TIMEOUT
+            dead.receipt_transport_timeout = True
+            dead.event_payload['failure_category'] = RECEIPT_TRANSPORT_TIMEOUT
+            note += '; receipt outcome unknown. Verify existing external effects before continuing.'
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False
@@ -256,6 +273,16 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
+    if classified_receipt_timeout(conn, task_id):
+        # Retrying this category is not proof that an unknown operation had no effect.
+        # Require the exact old admission settled AND every recorded interpreter gone;
+        # do not use the generic bound-interpreter-gone bypass for an unresolved timeout.
+        admission = _admission_row(_owner_receipt(conn, task_id))
+        row = conn.execute('SELECT worker_pid, worker_started_at FROM tasks WHERE id=?', (task_id,)).fetchone()
+        from hermes_cli.kanban_db_dispatch import _worker_alive
+        pids = _run_worker_pids(conn, row, task_id)
+        return (admission is None or admission[0] != 'terminal' or not pids
+                or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids))
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):

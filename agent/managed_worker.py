@@ -580,10 +580,11 @@ def main():
         controls_in = _claim_stdin_control()
         frame = validate_bootstrap(read_frame(controls_in))
         execute(frame, channel, controls_in)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        from gateway.worker_receipts.failure import worker_error_fields
+        channel.send('error', **worker_error_fields(exc))
         return 1
     finally:
         channel.stream.close()
