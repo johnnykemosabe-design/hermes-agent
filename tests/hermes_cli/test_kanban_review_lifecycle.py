@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,114 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_ops
+from hermes_cli import kanban_pr_acceptance as pr_acceptance
+
+
+@pytest.fixture(autouse=True)
+def pr_lookup(monkeypatch):
+    """Keep PR-state lookups offline, including existing guard tests."""
+    response = SimpleNamespace(stdout="OPEN\n", returncode=0)
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        if isinstance(response.stdout, Exception):
+            raise response.stdout
+        return response
+
+    monkeypatch.setattr(pr_acceptance, "subprocess", SimpleNamespace(
+        run=run, DEVNULL=subprocess.DEVNULL,
+        SubprocessError=subprocess.SubprocessError,
+    ))
+    cache = getattr(pr_acceptance, "_RESPAWN_PR_CACHE", {})
+    cache.clear()
+    yield response, calls
+    cache.clear()
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED"])
+@pytest.mark.parametrize("author", ["reviewer", "worker"])
+def test_inactive_pr_citation_does_not_guard_ready_card(
+    kanban_home, monkeypatch, pr_lookup, state, author,
+):
+    """ops-infrastructure #1376: parent/own inactive PR citations allow dispatch."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    pr_lookup[0].stdout = state + "\n"
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="continue after merged parent", assignee="worker")
+        kb.add_comment(conn, tid, author=author,
+                       body="Prior PR: https://github.com/example/repo/pull/1375")
+        assert kbd.check_respawn_guard(conn, tid) is None
+        result = kbd.dispatch_once(conn, dry_run=True)
+        assert tid in [task[0] for task in result.spawned]
+        assert tid not in dict(result.respawn_guarded)
+
+
+@pytest.mark.parametrize("response", [
+    "OPEN\n", "", "unknown\n", "closed\n",
+    FileNotFoundError("gh missing"),
+    subprocess.TimeoutExpired("gh", 2),
+    subprocess.CalledProcessError(1, "gh"),
+])
+def test_own_open_pr_or_unverified_lookup_keeps_guard(kanban_home, pr_lookup, response):
+    pr_lookup[0].stdout = response
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="own PR", assignee="worker")
+        kb.add_comment(conn, tid, author="worker",
+                       body="Opened https://github.com/example/repo/pull/12")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+    args, kwargs = pr_lookup[1][0]
+    assert args[0] == ["gh", "pr", "view", "https://github.com/example/repo/pull/12",
+                       "--json", "state", "--jq", ".state"]
+    assert kwargs["timeout"] == 2
+    assert kwargs["check"] is True
+
+
+@pytest.mark.parametrize("initial", ["OPEN\n", "CLOSED\n", FileNotFoundError("gh missing")])
+def test_pr_state_cache_expires_and_rechecks(monkeypatch, pr_lookup, initial):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(pr_acceptance, "time", SimpleNamespace(monotonic=lambda: clock.now),
+                        raising=False)
+    response, calls = pr_lookup
+    response.stdout = initial
+    url = "https://github.com/example/repo/pull/12"
+    expected = initial != "CLOSED\n"
+    assert pr_acceptance.respawn_pr_may_be_open(url) is expected
+    response.stdout = "OPEN\n" if not expected else "CLOSED\n"
+    clock.now += 59
+    assert pr_acceptance.respawn_pr_may_be_open(url) is expected
+    assert len(calls) == 1
+    clock.now += 1
+    assert pr_acceptance.respawn_pr_may_be_open(url) is not expected
+    assert len(calls) == 2
+
+
+def test_pr_state_cache_has_bounded_size(pr_lookup):
+    response, calls = pr_lookup
+    response.stdout = "CLOSED\n"
+    for number in range(257):
+        assert not pr_acceptance.respawn_pr_may_be_open(
+            f"https://github.com/example/repo/pull/{number + 1}")
+    assert len(pr_acceptance._RESPAWN_PR_CACHE) == 256
+    assert not pr_acceptance.respawn_pr_may_be_open("https://github.com/example/repo/pull/1")
+    assert len(calls) == 258
+
+
+def test_merged_citation_cannot_hide_another_open_pr(kanban_home, monkeypatch, pr_lookup):
+    def run(argv, **kwargs):
+        return SimpleNamespace(stdout="MERGED\n" if argv[3].endswith("/1") else "OPEN\n")
+
+    monkeypatch.setattr(pr_acceptance.subprocess, "run", run)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="multiple PRs", assignee="worker")
+        kb.add_comment(conn, tid, author="worker", body=(
+            "Merged https://github.com/example/repo/pull/1; "
+            "current https://github.com/example/repo/pull/2"))
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
 @pytest.fixture

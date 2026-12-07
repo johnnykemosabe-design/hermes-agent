@@ -13,11 +13,42 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+
+
+# One tick of bounded staleness; cache failures too so an outage cannot hammer gh.
+_RESPAWN_PR_CACHE: OrderedDict[str, tuple[float, bool]] = OrderedDict()
+
+
+def respawn_pr_may_be_open(url: str) -> bool:
+    """Only confirmed MERGED/CLOSED lifts the guard; 60s TTL, 256-entry cap.
+
+    This dispatcher observation uses its existing gh login, not completion-gate
+    authority. Unknown state, missing gh, denial and timeout all keep the guard.
+    """
+    cached = _RESPAWN_PR_CACHE.get(url)
+    if cached is not None and time.monotonic() < cached[0]:
+        return cached[1]
+    try:
+        result = subprocess.run(
+            ["gh", "pr", "view", url, "--json", "state", "--jq", ".state"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=2, check=True,
+        )
+        may_be_open = result.stdout.strip() not in {"MERGED", "CLOSED"}
+    except (OSError, subprocess.SubprocessError):
+        may_be_open = True
+    _RESPAWN_PR_CACHE[url] = (time.monotonic() + 60, may_be_open)
+    _RESPAWN_PR_CACHE.move_to_end(url)
+    while len(_RESPAWN_PR_CACHE) > 256:
+        _RESPAWN_PR_CACHE.popitem(last=False)
+    return may_be_open
 
 
 def validate_contract(value: str | None) -> str:
