@@ -2128,16 +2128,13 @@ def cmd_update(args):
     """Admit an apply before any update marker, takeover or snapshot is possible."""
     _hermes_current_updater_frame = True
     from hermes_cli.update_window_guard import update_guard
-
     with update_guard(args, PROJECT_ROOT):
         return _cmd_update_admitted(args)
 
 
 def _cmd_update_admitted(args):
     """Update Hermes Agent: hangup protection + update lock around ``_cmd_update_impl``."""
-    # Marks this frame as the CURRENT updater for
-    # _old_updater.in_historical_update(); historical on-disk updaters do not
-    # declare this local, so only they hand off through retired shims.
+    # Only current updater frames carry this marker; historical ones use retired shims.
     _hermes_current_updater_frame = True
     from hermes_cli.update_owning_install import retarget_to_owning_install
 
@@ -2147,9 +2144,7 @@ def _cmd_update_admitted(args):
     gateway_mode = getattr(args, "gateway", False)
 
     _update_io_state = _install_hangup_protection(gateway_mode=gateway_mode)
-    # Cross-process mutual exclusion: dashboard Update button, Tauri updater
-    # and this command all mutate one checkout; two at once strand it
-    # half-updated. Shares the marker the Tauri/Electron updaters already use.
+    # Serialize all update surfaces on the shared Desktop/Tauri marker: one checkout, one writer.
     from hermes_cli.update_lock import (
         UPDATE_EXIT_CONCURRENT,
         UpdateLock,
@@ -2168,8 +2163,7 @@ def _cmd_update_admitted(args):
     from pm import InstallError
 
     def _custody_refusal() -> str | None:
-        # m2: readers swallow an OSError, so a refused update child can end the run as a misleading
-        # downstream error; the refusal is what stopped it. Never on POSIX (nothing refuses there).
+        # Prefer custody refusal over downstream OSError fallout (Windows only).
         custody = sys.modules.get("hermes_cli.update_custody")
         return custody.refusal_notice() if custody is not None else None
 
@@ -2185,9 +2179,7 @@ def _cmd_update_admitted(args):
 
         raise SystemExit(1) from exc
     except SystemExit as _update_exit:
-        # Receipt boundary: the impl has many early sys.exit paths that never
-        # reach an inner finalize. Persist any still-open receipt with the real
-        # exit code (no-op if already finalized), then let the exit proceed.
+        # Finalize still-open receipts on early exits; already-finalized receipts are unchanged.
         _code = _update_exit.code if isinstance(_update_exit.code, int) else 1
         if _code and (refusal := _custody_refusal()):
             print(refusal)
@@ -2211,7 +2203,6 @@ def _cmd_update_admitted(args):
     finally:
         _update_lock.release()
         _finalize_update_output(_update_io_state)
-
 
 
 def _coalesce_session_name_args(argv: list) -> list:

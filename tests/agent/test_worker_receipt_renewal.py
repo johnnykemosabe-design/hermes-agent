@@ -15,9 +15,9 @@ import pytest
 
 from agent import runtime_session_store as runtime
 from agent import turn_facade_lease as tfl
-from tests.agent.test_worker_rpc_connection_reuse import owner  # shared authenticated loopback fixture
 from tests.waiting import wait_until
 
+pytest_plugins = ['tests.agent.test_worker_rpc_connection_reuse']
 RESULTS = []
 
 
@@ -109,7 +109,7 @@ class RealDelayLink:
     def receive(self, timeout):
         op = self.sent[-1]['params'].get('operation')
         delay = self.append_delay if op == 'transcript.append' else 0.0
-        threading.Event().wait(min(timeout, delay))
+        threading.Event().wait(min(timeout, delay))  # health: allow HX013 -- real owner silence is the behavior under test
         if delay > timeout:
             raise runtime.WorkerReceiptTimeout('worker_receipt_timeout')
         if op == 'transcript.append':

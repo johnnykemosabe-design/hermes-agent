@@ -2289,9 +2289,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "updates": {
-        # Opt-in ROOT admission gate: null/absent disables; {} enables documented defaults.
+        # Opt-in ROOT admission: null disables; {} enables defaults; pin first token is the exact target.
         "maintenance_window": None,
-        # Optional marker; its first token must exactly match an immutable requested target SHA.
         "pin_marker": None,
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
@@ -2301,9 +2300,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <HERMES_HOME>/backups/ (``hermes import`` restores; slow on large homes; ``--backup``
         # forces once). off = none (``--no-backup`` forces once). Legacy booleans: true -> full,
         # false -> off.
-        # Pre-update safety backup — ONE consolidated mechanism, three modes: Files over 1 GiB (e.g. a
-        # bloated state.db) are skipped with a warning so the snapshot stays fast. This is the #48200
-        # (wrong-path wipe) safety net.
         "pre_update_backup": "quick",
         # Full backup zips to retain (older pruned after each success; floored to 1 so the newest is
         # always kept). The quick snapshot always keeps exactly 1.

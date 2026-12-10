@@ -47,8 +47,6 @@ def root_home(tmp_path, monkeypatch):
 
 
 def test_refusal_precedes_reexec_marker_snapshot_and_apply(root_home, monkeypatch, capsys):
-    from hermes_cli import main, update_cmd, update_owning_install
-
     (root_home / "config.yaml").write_text(
         'updates:\n  maintenance_window:\n    allow: []\n')
     pid_file = root_home / "gateway.pid"
@@ -76,7 +74,6 @@ def test_refusal_precedes_reexec_marker_snapshot_and_apply(root_home, monkeypatc
 
 
 def test_check_bypasses_guard_and_keeps_existing_preflight(root_home, monkeypatch):
-    from hermes_cli import main, update_owning_install
     (root_home / "config.yaml").write_text('updates:\n  maintenance_window:\n    allow: []\n')
     monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)
     preflight = Mock(return_value=True)

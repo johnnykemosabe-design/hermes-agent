@@ -1008,7 +1008,6 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
-
     kind: str
     code: Optional[int]
     error_text: str
