@@ -524,6 +524,59 @@ Three reasons:
 
 The auto-injected kanban guidance teaches the model which tool to call when and in what order. It is injected only for the dispatcher-spawned worker that owns the task: an interactive session that merely has the `kanban` toolset enabled keeps the tools but is not told it "has been assigned ONE task", and a `delegate_task` child or a cron run fired from inside a worker — which inherit the worker's `HERMES_KANBAN_TASK` — neither receives the worker protocol nor records a terminal outcome against the worker's card when its own turn budget runs out.
 
+### Child custody before completion or archive
+
+**Closing or superseding a card = dispose every child + name the continuation.**
+The worker/orchestrator lifecycle formerly shipped as skills is now the injected
+`KANBAN_GUIDANCE`; it carries this same rule for both roles.
+
+`complete_task` and `archive_task` refuse children whose status is not `done` or
+`archived`. The error names every open direct child. Even `complete --force`
+only overrides the live-claim guard, never child custody. Supply one explicit
+entry per open child in `child_dispositions` (CLI: `--child-dispositions` JSON):
+
+```json
+{
+  "t_1234abcd": {"reparent": "t_abcd1234"},
+  "t_2345abcd": {"archive_child": "duplicate phase retired"},
+  "t_3456abcd": {"keep": "reviewer:2027-01-15"}
+}
+```
+
+- `reparent` replaces **only the closing parent's edge**, preserves other
+  dependencies and re-gates ready children. The target must exist and stay open
+  on the same board; self-links, combined cycles, closing targets and running
+  children are refused (as with ordinary dependency linking).
+- `archive_child` requires a nonempty reason. It is not an implicit subtree
+  archive: include dispositions for its own open children in the **same flat
+  map**, recursively. A shared descendant is keyed once, with one consistent
+  action. Unrelated and already-terminal ids are refused.
+- `keep` leaves the link, assignee and work intact and records an accountable
+  owner plus a strict ISO calendar date. This is an explicit custody/follow-up
+  record, **not** a timer, reassignment or permission to skip review. Use it for
+  pre-created checker/release children that must run after maker completion.
+
+All validation and task/run/link/event changes occur under one SQLite write
+transaction. Every disposition is recorded as `child_disposition` on **both**
+parent and child. Worker termination and workspace cleanup happen only after
+commit, never on a refused or rolled-back closure.
+
+An archive reason containing `SUPERSEDED` (case-insensitive) also requires:
+
+- `superseded_by`: another existing card id, `owner/repo#123`, or a full GitHub
+  pull-request URL. PR syntax is checked and retained; no remote fetch or claim
+  of PR existence/review is made.
+- `continues_with`: an existing **open** card not closing in this call, or
+  `none:<nonempty reason>` when no further work remains.
+
+Those fields are stored in the `archived` event. For `archive_child`, put them
+beside its reason in that child's disposition. The CLI exposes `--reason`,
+`--superseded-by` and `--continues-with`; closure fields are per-card, not bulk
+or `archive --rm` options. `kanban_archive` is an orchestrator-only tool and
+exposes the same fields; workers dispose their own children via completion,
+not by archiving unrelated cards. Existing parent gates, completion evidence,
+run ownership, delegated-child fences and maker/checker separation still apply.
+
 ### Recommended handoff evidence
 
 `kanban_complete(summary=..., metadata={...})` is intentionally flexible:

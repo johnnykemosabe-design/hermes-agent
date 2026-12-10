@@ -33,6 +33,7 @@ from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_closure import ClosureError
 
 
 # --- Flag parsing helpers ---
@@ -897,6 +898,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     ids, rc = _require_ids(args)
     if rc:
         return rc
+    dispositions, rc = _parse_child_dispositions(args)
+    if rc:
+        return rc
+    if dispositions is not None and len(ids) != 1:
+        return _err('--child-dispositions is per-task; close one card at a time', 2)
     summary = getattr(args, "summary", None)
     raw_meta = getattr(args, "metadata", None)
     # Handoff fields are per-run; refuse to copy them across N runs.
@@ -921,7 +927,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             try:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=_worker_run_id_for(tid),
+                                        child_dispositions=dispositions,
                                         force=bool(getattr(args, "force", False)))
+            except ClosureError as closure_err:
+                fail_msg[tid] = str(closure_err)
+                return False
             except kb.LiveClaimError:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
@@ -1119,6 +1129,28 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def _unique_disposition_pairs(pairs):
+    parsed = {}
+    for key, value in pairs:
+        if key in parsed:
+            raise ValueError(f'duplicate disposition key: {key}')
+        parsed[key] = value
+    return parsed
+
+
+def _parse_child_dispositions(args):
+    raw = getattr(args, 'child_dispositions', None)
+    if raw is None:
+        return None, 0
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_disposition_pairs)
+        if not isinstance(parsed, dict):
+            raise ValueError('must be a JSON object')
+    except ValueError as exc:
+        return None, _err(f'invalid --child-dispositions: {exc}', 2)
+    return parsed, 0
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -1126,12 +1158,25 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("choose either task_ids to archive or --rm archived task_ids")
     if not ids and not purge_ids:
         return _err("at least one task_id is required")
+    dispositions, rc = _parse_child_dispositions(args)
+    if rc:
+        return rc
+    closure = {name: getattr(args, name, None) for name in ('reason', 'superseded_by', 'continues_with')}
+    if (dispositions is not None or any(v is not None for v in closure.values())) and (purge_ids or len(ids) != 1):
+        return _err('closure fields are per-task and cannot be used with bulk archive or --rm', 2)
+    failures = {}
     with kbc.connect_closing() as conn:
         if purge_ids:
             return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
-        return _bulk_apply(ids, lambda tid: kb.archive_task(conn, tid),
-                           lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+        def op(tid):
+            failures[tid] = f'cannot archive {tid}'
+            try:
+                return kb.archive_task(conn, tid, child_dispositions=dispositions, **closure)
+            except ClosureError as exc:
+                failures[tid] = str(exc)
+                return False
+        return _bulk_apply(ids, op, lambda tid: f'Archived {tid}', failures.__getitem__)
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
