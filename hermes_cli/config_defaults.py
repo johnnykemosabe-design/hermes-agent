@@ -2289,6 +2289,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "updates": {
+        # Opt-in ROOT admission gate: null/absent disables; {} enables documented defaults.
+        "maintenance_window": None,
+        # Optional marker; its first token must exactly match an immutable requested target SHA.
+        "pin_marker": None,
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
         # Pre-update backup. quick = snapshot small critical state (pairing JSONs, cron jobs,

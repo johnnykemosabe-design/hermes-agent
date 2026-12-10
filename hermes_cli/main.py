@@ -2125,6 +2125,15 @@ from hermes_cli.update_receipt import update_receipt_scope
 
 @update_receipt_scope()
 def cmd_update(args):
+    """Admit an apply before any update marker, takeover or snapshot is possible."""
+    _hermes_current_updater_frame = True
+    from hermes_cli.update_window_guard import update_guard
+
+    with update_guard(args, PROJECT_ROOT):
+        return _cmd_update_admitted(args)
+
+
+def _cmd_update_admitted(args):
     """Update Hermes Agent: hangup protection + update lock around ``_cmd_update_impl``."""
     # Marks this frame as the CURRENT updater for
     # _old_updater.in_historical_update(); historical on-disk updaters do not
