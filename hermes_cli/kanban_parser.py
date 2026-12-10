@@ -303,6 +303,7 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg('--child-dispositions', help='JSON object keyed by child id: one reparent, archive_child, or keep action per open child'),
     ], help="Mark one or more tasks done"),
     _cmd("edit", [
         _TASK_ID,
@@ -359,6 +360,10 @@ _SPECS = [
     ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
+        _arg('--reason', help='Archive reason; SUPERSEDED requires both successor links'),
+        _arg('--superseded-by', help='Existing card id or qualified GitHub PR'),
+        _arg('--continues-with', help='Open continuation card id, or none:<reason>'),
+        _arg('--child-dispositions', help='JSON object keyed by child id: one reparent, archive_child, or keep action per open child'),
         _arg("--rm", dest="purge_ids", nargs="+",
              help="Permanently delete already-archived task ids from the board"),
     ], help="Archive one or more tasks"),
