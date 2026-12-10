@@ -351,6 +351,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
             child_id,
             summary="approved after parent stabilized",
             expected_run_id=review.current_run_id,
+            child_dispositions={grandchild_id: {"keep": "writer:2099-01-01"}},
         )
         grandchild = kb.get_task(conn, grandchild_id)
         assert grandchild is not None
