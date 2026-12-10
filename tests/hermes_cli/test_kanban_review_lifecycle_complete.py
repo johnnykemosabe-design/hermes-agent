@@ -216,7 +216,8 @@ def test_review_changes_reapply_parent_gate(conn):
 
     # Move the task through review while its parent is temporarily terminal,
     # then make the parent non-terminal again before changes are requested.
-    assert kb.complete_task(conn, parent_id, result="done")
+    assert kb.complete_task(conn, parent_id, result="done",
+                            child_dispositions={task_id: {"keep": "builder:2099-01-01"}})
     implementation = kb.claim_task(conn, task_id, claimer="builder:1")
     assert implementation is not None
     assert kb.request_review(
@@ -264,7 +265,8 @@ def test_parent_reopen_blocks_request_review_until_parent_is_done(conn) -> None:
     still_running = kb.get_task(conn, task_id)
     assert still_running is not None
     assert still_running.status == "running"
-    assert kb.complete_task(conn, parent_id, result="done")
+    assert kb.complete_task(conn, parent_id, result="done",
+                            child_dispositions={task_id: {"keep": "builder:2099-01-01"}})
     assert kb.request_review(
         conn,
         task_id,
@@ -532,7 +534,8 @@ def test_review_dependency_wait_reenters_review_after_parent_finishes(conn) -> N
     waiting = kb.get_task(conn, task_id)
     assert waiting is not None
     assert waiting.status == "todo"
-    assert kb.complete_task(conn, parent_id, result="done")
+    assert kb.complete_task(conn, parent_id, result="done",
+                            child_dispositions={task_id: {"keep": "builder:2099-01-01"}})
     resumed = kb.get_task(conn, task_id)
     assert resumed is not None
     assert resumed.status == "review"

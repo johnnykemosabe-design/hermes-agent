@@ -920,6 +920,7 @@ def test_worker_lifecycle_through_tools(worker_env):
     comp = json.loads(kt._handle_complete({
         "summary": "implemented + spawned QA follow-up",
         "metadata": {"child_task": child_out["task_id"]},
+        "child_dispositions": {child_out["task_id"]: {"keep": "qa:2099-01-01"}},
     }))
     assert comp["ok"]
 
