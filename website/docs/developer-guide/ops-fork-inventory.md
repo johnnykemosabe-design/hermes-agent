@@ -23,6 +23,20 @@ and are not silently imported.
 | `10ea8e38e355bac4f9ea6f73c80bdc05612638d6` | fix(worker): bound receipt loss and classify retry accounting on a428 | SAFETY — receipt/kanban crash-reclaim | rebased here: port onto BASE preserving upstream exact-receipt recovery and WorkerRPCRefused behavior; original tests retained, adaptations documented in source handoff |
 | `4acc69e7956f8938417bcb7aad1e2b27db4f99e0` | Merge PR #9: a428 receipt bound and classified retry without resend (Reviewed-Head 10ea8e38e355bac4f9ea6f73c80bdc05612638d6, REVIEW_PASS t_03ad8c3a) | SAFETY — merge metadata | rebased here via its non-merge parents; merge contains no independent behavior, and its old-head review is not approval of this candidate |
 
+## Explicitly deferred open-branch safety work (Ops ruling)
+
+Fork PR #7, `fix/managed-worker-shutdown-a`, head `8fe1bc06` (unmerged draft
+on a428): SAFETY (crash-reclaim), status **deferred → port card t_88283940
+(executor), review t_f7b5c0e6, owner ops**. Ops disposition dated 2026-12-09;
+no installation date is authorized. Do NOT import it into this PR.
+`ManagedWorker.interrupt(message=None)` ABI is already upstream in 2e0157dd;
+failed-stop foreground reclaim and stop() shield/re-entrancy guard are not.
+This open branch is outside the old-pin/target ancestry set above.
+
+Ops also observed that `profiles/ops/state/HERMES_RUNTIME_PIN` still names
+`a428f534… t_968ab7f8` while live runtime is 2e0157dd. Marker repair belongs
+to the independent-PASS, in-window ops step, not this source candidate.
+
 ## Recompute
 
 ```bash
