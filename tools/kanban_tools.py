@@ -779,12 +779,25 @@ def _handle_complete(args: dict, **kw) -> str:
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
+        dispositions = _child_dispositions(args)
+        if os.environ.get('HERMES_KANBAN_TASK') and dispositions:
+            for child_id, entry in dispositions.items():
+                action = next((key for key in ('archive_child', 'reparent')
+                               if isinstance(entry, dict) and key in entry), None)
+                if action or (isinstance(entry, dict) and
+                              ('superseded_by' in entry or 'continues_with' in entry)):
+                    child = kb.get_task(conn, child_id)
+                    assignee = child.assignee if child else 'unknown'
+                    raise _Reject(
+                        f"worker cannot {action or 'supersede'} child {child_id} "
+                        f"(assignee: {assignee}); child_dispositions on a worker may only use keep. "
+                        "Ask a non-worker orchestrator/human to change custody.")
         _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
                 created_cards=created_cards, expected_run_id=_worker_run_id(tid),
-                child_dispositions=_child_dispositions(args))
+                child_dispositions=dispositions)
         except kb.ArtifactPreservationError as artifact_err:
             # Structured rejection — surface the phantom ids so the worker can retry with a corrected list
             # or drop the field. Audit event already landed in the DB. The task itself was NOT mutated (the

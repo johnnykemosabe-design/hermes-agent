@@ -531,8 +531,11 @@ The worker/orchestrator lifecycle formerly shipped as skills is now the injected
 `KANBAN_GUIDANCE`; it carries this same rule for both roles.
 
 `complete_task` and `archive_task` refuse children whose status is not `done` or
-`archived`. The error names every open direct child. Even `complete --force`
-only overrides the live-claim guard, never child custody. Supply one explicit
+`archived`. The error names every open direct child. The dashboard PATCH and
+bulk close/archive actions accept `child_dispositions` in their JSON bodies;
+a refused PATCH returns HTTP 409 with the open-child list, while bulk returns a
+per-card error without closing that card. Even `complete --force` only overrides
+the live-claim guard, never child custody. Supply one explicit
 entry per open child in `child_dispositions` (CLI: `--child-dispositions` JSON):
 
 ```json
@@ -555,6 +558,10 @@ entry per open child in `child_dispositions` (CLI: `--child-dispositions` JSON):
   owner plus a strict ISO calendar date. This is an explicit custody/follow-up
   record, **not** a timer, reassignment or permission to skip review. Use it for
   pre-created checker/release children that must run after maker completion.
+  **Dispatcher workers (`HERMES_KANBAN_TASK` set) may use only `keep`** on
+  `kanban_complete`; attempted `archive_child`, `reparent`, or `SUPERSEDED`
+  custody is refused with the child and assignee named. A non-worker human or
+  orchestrator must make those custody-changing decisions.
 
 All validation and task/run/link/event changes occur under one SQLite write
 transaction. Every disposition is recorded as `child_disposition` on **both**

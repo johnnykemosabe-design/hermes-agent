@@ -2604,6 +2604,12 @@ def _claim_is_live(trow) -> bool:
     )
 
 
+def closure_error_type() -> type[ValueError]:
+    """Expose the custody refusal type to dashboard adapters without importing a core submodule."""
+    from hermes_cli.kanban_closure import ClosureError
+    return ClosureError
+
+
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,

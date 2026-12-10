@@ -1,0 +1,30 @@
+{
+  "provenance": "Synthetic IDs reproducing the 2026-12-02 22:05 B1/B2 maker-reviewer graph from the R2 checker replay; never opens the live board.",
+  "nodes": [
+    {"alias": "ext0", "title": "external t_9a2d3313", "assignee": "planner", "parents": []},
+    {"alias": "ext1", "title": "external t_c28adbbb", "assignee": "planner", "parents": []},
+    {"alias": "ext2", "title": "external t_d002372d", "assignee": "planner", "parents": []},
+    {"alias": "ext3", "title": "external t_edd58687", "assignee": "planner", "parents": []},
+    {"alias": "ext4", "title": "external t_f708e61c", "assignee": "planner", "parents": []},
+    {"alias": "ext5", "title": "external t_38a2ee56", "assignee": "planner", "parents": []},
+    {"alias": "ext6", "title": "external t_569660a4", "assignee": "planner", "parents": []},
+    {"alias": "replan", "title": "one-book replan t_2dcd318b analog", "assignee": "planner", "parents": []},
+    {"alias": "B1", "title": "B1 maker t_a5d6ef3f", "assignee": "maker", "parents": ["ext0", "ext1"]},
+    {"alias": "B2", "title": "B2 maker t_c2fc964f", "assignee": "maker", "parents": ["ext2", "ext3", "ext1"]},
+    {"alias": "B1R", "title": "B1R reviewer t_5b99139d", "assignee": "reviewer", "parents": ["B1"]},
+    {"alias": "B2R", "title": "B2R reviewer t_6f23b4c7", "assignee": "reviewer", "parents": ["B2"]},
+    {"alias": "B3", "title": "B3", "assignee": "maker", "parents": ["B1R", "B2R", "ext4"]},
+    {"alias": "B3R", "title": "B3R", "assignee": "reviewer", "parents": ["B3"]},
+    {"alias": "B4", "title": "B4", "assignee": "maker", "parents": ["B3R", "ext5", "ext0"]},
+    {"alias": "B4R", "title": "B4R", "assignee": "reviewer", "parents": ["B4"]},
+    {"alias": "B5", "title": "B5", "assignee": "maker", "parents": ["B4R"]},
+    {"alias": "B5R", "title": "B5R", "assignee": "reviewer", "parents": ["B5"]},
+    {"alias": "B6", "title": "B6", "assignee": "maker", "parents": ["B5R", "B2R"]},
+    {"alias": "B6R", "title": "B6R", "assignee": "reviewer", "parents": ["B6"]},
+    {"alias": "B6P", "title": "B6P", "assignee": "ops", "parents": ["B6R"]},
+    {"alias": "HL", "title": "HL", "assignee": "maker", "parents": ["ext6"]},
+    {"alias": "HLR", "title": "HLR", "assignee": "reviewer", "parents": ["HL"]}
+  ],
+  "scheduled": ["B1", "B2", "B1R", "B2R"],
+  "downstream": ["B3", "B3R", "B4", "B4R", "B5", "B5R", "B6", "B6R", "B6P", "HL", "HLR"]
+}

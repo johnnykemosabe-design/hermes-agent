@@ -95,20 +95,15 @@ _CHILD_DISPOSITIONS = {
     'description': (
         'Required for every open child when closing a card. Key by child id; each value has exactly one '
         'action: reparent=<existing open parent>, archive_child=<reason>, or keep=<owner>:<YYYY-MM-DD>. '
-        'Include descendants of archived children in the same map. SUPERSEDED archive_child entries '
-        'also require superseded_by and continues_with (card id or none:<reason>).'
+        'Include descendants of archived children in the same map. Workers may only keep children; '
+        'reparent/archive_child and SUPERSEDED require a non-worker orchestrator/human. SUPERSEDED '
+        'archive_child entries also require superseded_by and continues_with (card id or none:<reason>).'
     ),
     'additionalProperties': {
-        'oneOf': [
-            {'type': 'object', 'properties': {action: {'type': 'string'}},
-             'required': [action], 'additionalProperties': False}
-            for action in ('reparent', 'keep')
-        ] + [{
-            'type': 'object',
-            'properties': {name: {'type': 'string'} for name in
-                           ('archive_child', 'superseded_by', 'continues_with')},
-            'required': ['archive_child'], 'additionalProperties': False,
-        }],
+        'type': 'object',
+        'properties': {name: {'type': 'string'} for name in
+                       ('reparent', 'keep', 'archive_child', 'superseded_by', 'continues_with')},
+        'additionalProperties': False,
     },
 }
 

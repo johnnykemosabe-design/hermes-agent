@@ -1,4 +1,5 @@
 """Child custody at closure; synthetic replay of the December 2 orphan shape."""
+import json
 from pathlib import Path
 
 import pytest
@@ -171,6 +172,23 @@ def test_bad_disposition_rolls_back_whole_call(board, entry):
     assert list(board.iterdump()) == before
 
 
+@pytest.mark.parametrize('kind', ['unrelated', 'terminal'])
+def test_extra_child_id_is_refused_without_mutation(board, kind):
+    parent = kb.create_task(board, title='parent', assignee='maker')
+    child = kb.create_task(board, title='open', parents=[parent], assignee='reviewer')
+    if kind == 'unrelated':
+        extra = kb.create_task(board, title='unrelated', assignee='reviewer')
+    else:
+        extra = kb.create_task(board, title='completed', parents=[parent], assignee='reviewer')
+        with kb.write_txn(board):
+            board.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (extra,))
+    before = list(board.iterdump())
+    with pytest.raises(ValueError, match='unrelated or already-terminal'):
+        kb.complete_task(board, parent, summary='built', child_dispositions={
+            child: {'keep': 'reviewer:2099-01-01'}, extra: {'keep': 'reviewer:2099-01-01'}})
+    assert list(board.iterdump()) == before
+
+
 def test_reparent_joint_cycle_and_closing_target_refused(board):
     parent = kb.create_task(board, title='parent', assignee='maker')
     a, b = [kb.create_task(board, title=name, parents=[parent], assignee='checker') for name in ['a', 'b']]
@@ -231,24 +249,42 @@ def test_new_child_arriving_during_completion_preflight_is_guarded(board, monkey
 
 
 def test_december_2_two_parent_thirteen_child_shape_is_refused_then_disposed(board):
-    # Synthetic shape replay, not a recovered historical database or unknown-id reconstruction.
-    roots = [kb.create_task(board, title=name, assignee='maker')
-             for name in ['t_a5d6ef3f', 't_c2fc964f']]
-    names = ['B1R t_5b99139d', 'B2R t_6f23b4c7'] + [f'synthetic B/HL continuation {i}' for i in range(11)]
-    children = [kb.create_task(board, title=name, parents=[roots[i % 2]], assignee='checker')
-                for i, name in enumerate(names)]
-    for root in roots:
+    # Checker-captured graph is data, but generated ids and the database stay private.
+    topology = json.loads((Path(__file__).parents[1] / 'fixtures/kanban_1202_topology.json').read_text())
+    ids = {}
+    for node in topology['nodes']:
+        ids[node['alias']] = kb.create_task(board, title=node['title'], assignee=node['assignee'],
+            parents=[ids[parent] for parent in node['parents']])
+    b1, b2, b1r, b2r, b3, b6, replan, ext4 = (
+        ids[key] for key in ('B1', 'B2', 'B1R', 'B2R', 'B3', 'B6', 'replan', 'ext4'))
+    assert len(topology['downstream']) == 11
+    assert len([n for n in topology['nodes'] if n['parents'] == ['B1']]) == 1
+    assert len([n for n in topology['nodes'] if n['parents'] == ['B2']]) == 1
+    with kb.write_txn(board):
+        for name in topology['scheduled']:
+            board.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (ids[name],))
+    for root, reviewer in ((b1, b1r), (b2, b2r)):
         before = list(board.iterdump())
         with pytest.raises(ValueError, match='open children') as error:
             kb.archive_task(board, root)
-        own = [child for child in children if root in kb.parent_ids(board, child)]
-        assert all(child in str(error.value) for child in own)
+        assert reviewer in str(error.value)
         assert list(board.iterdump()) == before
-        assert kb.archive_task(board, root, child_dispositions={
-            child: {'keep': 'checker:2099-01-01'} for child in own})
-    assert len(children) == 13
-    assert all(kb.get_task(board, child).status == 'ready' for child in children)
-    assert all(any(e.kind == 'child_disposition' for e in kb.list_events(board, child)) for child in children)
+    before = list(board.iterdump())
+    with pytest.raises(ValueError, match=b3):
+        kb.archive_task(board, b1, child_dispositions={b1r: {'archive_child': 'SUPERSEDED',
+            'superseded_by': replan, 'continues_with': replan}})
+    assert list(board.iterdump()) == before
+    assert kb.archive_task(board, b1, reason='SUPERSEDED', superseded_by=replan,
+        continues_with=replan, child_dispositions={
+            b1r: {'archive_child': 'SUPERSEDED', 'superseded_by': replan, 'continues_with': replan},
+            b3: {'reparent': replan}})
+    assert kb.get_task(board, b1r).status == 'archived'
+    assert set(kb.parent_ids(board, b3)) == {b2r, ext4, replan}
+    assert kb.archive_task(board, b2, child_dispositions={b2r: {'keep': 'reviewer:2099-01-01'}})
+    assert kb.get_task(board, b2r).status == 'scheduled'
+    assert kb.parent_ids(board, b2r) == [b2]
+    assert kb.get_task(board, b6).status == 'todo'
+    assert any(e.kind == 'child_disposition' for e in kb.list_events(board, b3))
 
 
 def test_cli_duplicate_dispositions_cannot_silently_choose_destructive_action(board):
