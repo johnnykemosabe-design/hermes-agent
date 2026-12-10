@@ -393,6 +393,12 @@ _DESKTOP_BUILD_ENTRY_POINTS = (
 )
 # What the entry points import, outside the update_* family and the pipeline above.
 _UPDATE_DEPENDENCIES = (
+    # The maintenance-window guard reads root policy and drains every kanban board.
+    "hermes_cli/kanban_db.py",
+    "hermes_cli/subcommands/__init__.py",
+    "hermes_cli/subcommands/pause.py",
+    "hermes_cli/config_effective.py",
+    "agent/runtime_scope.py",
     "hermes_cli/_subprocess_compat.py",  # update git env, process-tree kill, PM git exposure
     "hermes_cli/local_runtime/processes.py",  # bounded probes' spawn_server/job custody
     "agent/deadline.py",  # bounded probes' process-tree timeout cleanup
