@@ -3,8 +3,8 @@
 The native-home command tests cover notice -> argv -> profile -> selection ->
 config publication, not compilation of Hermes's core dependencies. On macOS
 Intel the locked cryptography has no wheel, so even a dependency-free plugin
-otherwise builds Rust/OpenSSL in every fixture HOME. The opt-in integration
-cases retain that complete PM path.
+otherwise builds Rust/OpenSSL in every fixture HOME. The wheel-gated integration
+cases retain that complete PM path, by default on compatible wheel hosts.
 
 Only the sync boundary is replaced here. The real PluginSelection still
 validates/renders/publishes the CLI's candidate; no expected home or plugin
@@ -16,6 +16,7 @@ import runpy
 import sys
 from pathlib import Path
 
+from hermes_cli.runtime_state import finish_publication, recover_publication
 from pm import client
 from pm.plugin_inputs import Selection
 from pm.publication import PluginSelection
@@ -27,7 +28,13 @@ def publish_dependency_free_selection(*, explicit, plugins):
     assert not plugins.data.get("extra_dirs"), "fixture cannot install plugin sources"
     selection = PluginSelection(dict(plugins.data))
     assert not selection.members, "fixture cannot build dependency-bearing plugins"
-    selection.publish(Path(__file__).resolve().parents[2])
+    root = Path(__file__).resolve().parents[2]
+    try:
+        selection.publish(root)
+        finish_publication(root)
+    except BaseException:
+        recover_publication(root)
+        raise
 
 
 def main():
