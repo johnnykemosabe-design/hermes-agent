@@ -92,6 +92,53 @@ runpy.run_module("hermes_cli.main", run_name="__main__", alter_sys=True)
             proc.communicate(timeout=5)
 
 
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_masked_termination_cannot_return_to_publication(tmp_path, signal_name):
+    home = _cli_home(tmp_path)
+    script = tmp_path / "masked_termination.py"
+    script.write_text('''import json, os, pathlib, signal, sys, threading
+from hermes_cli.update_window_guard import _paused_dispatch
+home = pathlib.Path(os.environ["HERMES_HOME"])
+signum = getattr(signal, sys.argv[1])
+original_write, original_link = pathlib.Path.write_text, os.link
+def write(path, data, *args, **kwargs):
+    result = original_write(path, data, *args, **kwargs)
+    if path.parent == home and '"owner"' in data:
+        assert threading.active_count() == 1
+        assert signum in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        # Reproduce a queued Python callback on the masked main thread.
+        # No unblocked worker can race the self-kill and hide its return.
+        signal.getsignal(signum)(signum, None)
+    return result
+def link(source, target, *args, **kwargs):
+    if pathlib.Path(target) == home / "ESTOP":
+        disposition = signal.getsignal(signum)
+        (home / "before-link.json").write_text(json.dumps({
+            "after_termination_handler": disposition == signal.SIG_DFL}))
+    return original_link(source, target, *args, **kwargs)
+pathlib.Path.write_text, os.link = write, link
+with _paused_dispatch(None):
+    raise AssertionError("terminated engagement was admitted")
+''')
+    env = dict(os.environ, HOME=str(tmp_path), HERMES_HOME=str(home),
+               TMPDIR=str(tmp_path / "tmp"))
+    for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_PROFILE"):
+        env.pop(key, None)
+    result = subprocess.run(
+        ["sandbox-exec", "-p", '(version 1)(allow default)(deny network*)(deny file-write*)'
+         f'(allow file-write* (subpath "{tmp_path}"))',
+         sys.executable, "-B", str(script), signal_name],
+        cwd=Path(__file__).resolve().parents[2], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == -getattr(signal, signal_name), result.stdout
+    publication = home / "before-link.json"
+    assert not publication.exists(), publication.read_text() if publication.exists() else result.stdout
+    assert not (home / "ESTOP").exists(), result.stdout
+
+
 # Real CLI integration: OS fence denies network and all writes outside this fixture.
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.platforms("macos")

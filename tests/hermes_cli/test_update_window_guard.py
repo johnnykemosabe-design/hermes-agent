@@ -113,6 +113,13 @@ def test_pin_first_token_is_exact(root_home, contents, target, refused):
     assert (guard.pin_refusal(marker, target) is not None) is refused
 
 
+def test_bom_prefixed_pin_admits_matching_target(root_home):
+    from hermes_cli import update_window_guard as guard
+    marker = root_home / "PIN"
+    marker.write_text("\ufeff" + "a" * 40 + " ops note\n", encoding="utf-8")
+    assert guard.pin_refusal(marker, "a" * 40) is None
+
+
 def test_unreadable_pin_refuses(root_home):
     from hermes_cli import update_window_guard as guard
     marker = root_home / "PIN"

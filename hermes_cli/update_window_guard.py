@@ -127,7 +127,7 @@ def _pin_token(marker: Path) -> str | None:
         marker.lstat()
     except FileNotFoundError:
         return None
-    tokens = marker.read_text(encoding="utf-8").split()
+    tokens = marker.read_text(encoding="utf-8-sig").split()
     if not tokens:
         raise ValueError("pin marker is empty")
     return tokens[0]
@@ -227,6 +227,8 @@ def _pause_exit_signals(resume):
         finally:
             # Preserve signal termination, not an exception in the git transaction.
             signal.signal(signum, signal.SIG_DFL)
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
             os.kill(os.getpid(), signum)
     try:
         if threading.current_thread() is threading.main_thread():
