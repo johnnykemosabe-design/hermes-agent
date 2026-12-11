@@ -25,7 +25,7 @@ def _cli_home(tmp_path, *, ceiling=300):
     return home
 
 
-def _start_update(home):
+def _start_update(home, *, fault_script=None):
     env = dict(os.environ, HOME=str(home.parent), HERMES_HOME=str(home),
                TMPDIR=str(home.parent / "tmp"), HERMES_DISABLE_LAZY_INSTALLS="1")
     for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_PROFILE"):
@@ -33,7 +33,8 @@ def _start_update(home):
     return subprocess.Popen(
         ["sandbox-exec", "-p", '(version 1)(allow default)(deny network*)(deny file-write*)'
          f'(allow file-write* (subpath "{home.parent}"))',
-         sys.executable, "-B", "-m", "hermes_cli.main", "update", "--yes", "--window-override", "t"],
+         sys.executable, "-B", *([str(fault_script)] if fault_script else ["-m", "hermes_cli.main"]),
+         "update", "--yes", "--window-override", "t"],
         cwd=Path(__file__).resolve().parents[2], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         start_new_session=True,
@@ -44,6 +45,51 @@ def _wait_for_pause(proc, home):
     assert wait_until(lambda: (home / "ESTOP").exists() or proc.poll() is not None, timeout=30)
     assert proc.poll() is None, proc.communicate(timeout=5)[0]
     assert (home / "ESTOP").exists()
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("phase", ["write", "publish"])
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+def test_real_cli_signal_during_owned_engagement(tmp_path, phase, signal_name):
+    home = _cli_home(tmp_path)
+    script = tmp_path / "slow_engagement.py"
+    script.write_text('''import json, os, pathlib, runpy, sys, threading
+home = pathlib.Path(os.environ["HERMES_HOME"])
+def slow():
+    (home / "slow-ready").write_text(json.dumps([t.name for t in threading.enumerate()]))
+    threading.Event().wait(10)
+original_write, original_link = pathlib.Path.write_text, os.link
+def write(path, data, *args, **kwargs):
+    result = original_write(path, data, *args, **kwargs)
+    if path.parent == home and '"owner"' in data:
+        slow()
+    return result
+def link(source, target, *args, **kwargs):
+    result = original_link(source, target, *args, **kwargs)
+    if pathlib.Path(target) == home / "ESTOP":
+        slow()
+    return result
+''' + ('pathlib.Path.write_text = write\n' if phase == "write" else 'os.link = link\n') + '''sys.argv[0] = "hermes_cli.main"
+runpy.run_module("hermes_cli.main", run_name="__main__", alter_sys=True)
+''')
+    proc = _start_update(home, fault_script=script)
+    try:
+        ready = home / "slow-ready"
+        assert wait_until(lambda: ready.exists() or proc.poll() is not None, timeout=30)
+        assert proc.poll() is None, proc.communicate(timeout=5)[0]
+        assert any("_monitor" in name for name in json.loads(ready.read_text()))
+        proc.send_signal(getattr(signal, signal_name))
+        output, _ = proc.communicate(timeout=15)
+        assert proc.returncode == (-15 if signal_name == "SIGTERM" else -2), output
+        assert not (home / "ESTOP").exists(), output
+        # SIGINT unwinds the temp-file context; TERM can terminate before its finally.
+        if signal_name == "SIGINT":
+            assert not list(home.glob(".ESTOP-*"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)
 
 
 # Real CLI integration: OS fence denies network and all writes outside this fixture.

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import threading
 from contextlib import suppress
 from datetime import datetime, timezone, UTC
@@ -68,6 +70,17 @@ def engage(reason: Optional[str] = None, *, owner: Optional[dict] = None) -> Pat
     payload = {"engaged_at": datetime.now(UTC).isoformat(), "reason": reason or None}
     if owner is not None:
         payload["owner"] = owner
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".ESTOP-", dir=path.parent)
+        temporary = Path(name)
+        try:
+            os.close(fd)
+            temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            # Publish complete owned bytes only, without replacing an operator pause.
+            os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return path
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

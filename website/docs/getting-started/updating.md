@@ -76,6 +76,17 @@ resumes the pause and defers with exit 75. Once admitted, the updater's existing
 SIGHUP-ignore protection remains in force; SIGTERM still cleans up its own pause.
 Previous signal handlers are restored when the guard exits.
 
+Owned pause creation writes a same-directory temporary file, then publishes the
+complete sentinel without replacing an existing one. A failed or partial write
+(for example, a full disk) defers with `cannot pause dispatch`, removes the
+temporary file, and leaves no owned ESTOP behind. Operator `hermes pause` and
+empty/garbled operator sentinels retain their existing fail-safe behavior.
+If a signal or interrupt arrives after publication but before byte capture,
+cleanup recognizes only this run's exact owner token and `update window drain`
+reason. The TERM/HUP mask is per-thread, not a process-wide delivery barrier.
+Regression coverage includes failed/partial writes, a successful guarded retry,
+and real CLI TERM/INT during slow writing and publication with a logging thread.
+
 The guard stamps its pause with an internal owner token (PID and process start
 time). A later guarded run may reclaim that token only when the owner is proven
 dead, including PID reuse after SIGKILL or a host restart. Unknown/unreadable

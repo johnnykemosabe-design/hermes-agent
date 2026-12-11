@@ -240,7 +240,8 @@ def _pause_exit_signals(resume):
                 previous[signum] = old
                 signal.signal(signum, terminate)
             if previous and hasattr(signal, "pthread_sigmask"):
-                # Defer delivery until pause creation and byte capture finish.
+                # Block delivery on this thread during creation/capture. Other
+                # threads can receive signals; resume also recognizes our token.
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
         yield ready
     finally:
@@ -300,7 +301,16 @@ def _paused_dispatch(override):
             except FileNotFoundError:
                 current = None
             # Do not lift a later, separately engaged operator pause.
-            if ours is not None and current == ours:
+            owned = ours is not None and current == ours
+            if ours is None and current is not None:
+                # A signal/interrupt may arrive after publication but before capture.
+                try:
+                    state = json.loads(current)
+                except (ValueError, UnicodeError):
+                    state = None
+                owned = (isinstance(state, dict) and state.get("owner") == owner
+                         and state.get("reason") == "update window drain")
+            if owned:
                 cmd_resume(Namespace())
     with _pause_exit_signals(resume) as ready:
         try:

@@ -472,6 +472,81 @@ def test_failed_pause_write_refuses_and_calls_resume(root_home, monkeypatch):
     assert not estop.is_engaged()
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_owned_pause_write_failure_leaves_no_sentinel(root_home, monkeypatch, capsys, partial):
+    import errno
+    (root_home / "config.yaml").write_text('updates:\n  maintenance_window: {}\n')
+    admitted = Mock()
+    monkeypatch.setattr(main, "_cmd_update_admitted", admitted)
+    original = Path.write_text
+    failed = []
+    def fail_owned_write(path, data, *args, **kwargs):
+        if path.parent == root_home and '"owner"' in data:
+            # Real create/truncate and optionally a partial write before storage fails.
+            with path.open("w", encoding="utf-8") as stream:
+                stream.write(data[:len(data) // 2] if partial else "")
+            failed.append(path)
+            raise OSError(errno.ENOSPC, "fixture disk full")
+        return original(path, data, *args, **kwargs)
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "write_text", fail_owned_write)
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_update(SimpleNamespace(window_override="t"))
+    assert exc.value.code == 75
+    assert failed
+    assert not (root_home / "ESTOP").exists()
+    assert all(not path.exists() for path in failed)
+    assert "cannot pause dispatch" in capsys.readouterr().out
+    admitted.assert_not_called()
+    main.cmd_update(SimpleNamespace(window_override="t"))
+    admitted.assert_called_once()
+    assert not (root_home / "ESTOP").exists()
+
+
+def test_operator_pause_racing_owned_publication_is_preserved(root_home, monkeypatch):
+    from hermes_cli import update_window_guard as guard
+    operator = b'{"reason":"operator before publication"}'
+    original = Path.write_text
+    def replace_during_write(path, data, *args, **kwargs):
+        result = original(path, data, *args, **kwargs)
+        if path.parent == root_home and '"owner"' in data:
+            (root_home / "ESTOP").write_bytes(operator)
+        return result
+    monkeypatch.setattr(Path, "write_text", replace_during_write)
+    with pytest.raises(SystemExit) as exc:
+        with guard._paused_dispatch("t"):
+            pytest.fail("operator pause was overwritten")
+    assert exc.value.code == 75
+    assert (root_home / "ESTOP").read_bytes() == operator
+    assert not list(root_home.glob(".ESTOP-*"))
+
+
+@pytest.mark.parametrize("replacement", ["own", "other_owner", "other_reason", "garbled"])
+def test_interrupt_before_pause_capture_resumes_only_exact_owner(root_home, monkeypatch, replacement):
+    from hermes_cli import update_window_guard as guard
+    from hermes_cli.subcommands import pause
+    sentinel = root_home / "ESTOP"
+    saved = []
+    def interrupt(args):
+        state = {"reason": args.reason, "owner": dict(args._owner)}
+        if replacement == "other_owner":
+            state["owner"]["create_time"] -= 1
+        elif replacement == "other_reason":
+            state["reason"] = "operator"
+        contents = b"not json" if replacement == "garbled" else json.dumps(state).encode()
+        sentinel.write_bytes(contents)
+        saved.append(contents)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pause, "cmd_pause", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        with guard._paused_dispatch("t"):
+            pytest.fail("interrupted engagement admitted")
+    if replacement == "own":
+        assert not sentinel.exists()
+    else:
+        assert sentinel.read_bytes() == saved[0]
+
+
 @pytest.mark.parametrize("backend_error", [False, True])
 def test_unreadable_root_policy_defers_before_apply(root_home, monkeypatch, backend_error):
     from hermes_cli import update_window_guard as guard
