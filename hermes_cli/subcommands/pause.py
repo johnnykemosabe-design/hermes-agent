@@ -17,7 +17,8 @@ def cmd_pause(args: argparse.Namespace) -> int:
 
     reason = getattr(args, "reason", None)
     already = is_engaged()
-    path = engage(reason=reason)
+    owner = getattr(args, "_owner", None)  # Internal guard only; not a CLI option.
+    path = engage(reason=reason, owner=owner) if owner is not None else engage(reason=reason)
     state = get_state() or {}
     verb = "Still paused" if already else "Hermes paused"
     detail = f" — reason: {state['reason']}" if state.get("reason") else ""

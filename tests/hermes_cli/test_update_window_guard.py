@@ -247,6 +247,136 @@ def test_preexisting_pause_is_preserved(root_home, monkeypatch):
     assert pause.read_bytes() == b'{"reason":"operator"}'
 
 
+def _guard_owner():
+    import os
+    import psutil
+    return {"kind": "update_window_guard", "pid": os.getpid(),
+            "create_time": psutil.Process().create_time()}
+
+
+@pytest.mark.parametrize("owner_state", ["dead", "reused_pid", "live", "operator", "wrong_reason", "no_token"])
+def test_dead_guard_owner_only_is_reclaimed(root_home, monkeypatch, owner_state):
+    import psutil
+    from hermes_cli.subcommands.pause import cmd_pause
+    pause = root_home / "ESTOP"
+    owner = _guard_owner()
+    reason = "update window drain"
+    if owner_state == "dead":
+        owner["pid"] = 1073741824
+        assert not psutil.pid_exists(owner["pid"])
+    elif owner_state == "reused_pid":
+        owner["create_time"] -= 1000
+    elif owner_state == "wrong_reason":
+        reason = "operator"
+        owner["pid"] = 1073741824
+    if owner_state in {"operator", "no_token"}:
+        cmd_pause(SimpleNamespace(reason=None if owner_state == "operator" else reason))
+    else:
+        pause.write_text(json.dumps({"reason": reason, "owner": owner}))
+    original = pause.read_bytes()
+    _running_board(root_home, "default", 1)
+    (root_home / "config.yaml").write_text(
+        'updates:\n  maintenance_window:\n    allow: []\n    drain_ceiling_s: 0\n')
+    monkeypatch.setattr(main, "_cmd_update_admitted", Mock(side_effect=AssertionError("apply reached")))
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_update(SimpleNamespace(window_override="t"))
+    assert exc.value.code == 75
+    if owner_state in {"dead", "reused_pid"}:
+        assert not pause.exists()
+    else:
+        assert pause.read_bytes() == original
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("hangup", ["default", "already_ignored", "admitted"])
+def test_owned_pause_restores_handlers_without_weakening_hangup(root_home, monkeypatch, hangup):
+    import signal
+    from hermes_cli import update_window_guard as guard
+    previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    state = None
+    try:
+        if hangup == "already_ignored":
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        before = {s: signal.getsignal(s) for s in previous}
+        with pytest.raises(RuntimeError, match="fixture exit"):
+            with guard._paused_dispatch("t"):
+                assert callable(signal.getsignal(signal.SIGTERM))
+                if hangup == "admitted":
+                    state = main._install_hangup_protection(gateway_mode=False)
+                if hangup != "default":
+                    assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+                raise RuntimeError("fixture exit")
+        assert {s: signal.getsignal(s) for s in previous} == before
+        assert not (root_home / "ESTOP").exists()
+    finally:
+        main._finalize_update_output(state)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def test_operator_replacement_during_pause_creation_is_not_owned(root_home, monkeypatch):
+    from hermes_cli import update_window_guard as guard
+    from hermes_cli.subcommands import pause
+    operator = b'{"reason":"operator during creation"}'
+    monkeypatch.setattr(pause, "cmd_pause", lambda args: (root_home / "ESTOP").write_bytes(operator))
+    with pytest.raises(SystemExit) as exc:
+        with guard._paused_dispatch("t"):
+            pytest.fail("a replaced pause cannot be acquired")
+    assert exc.value.code == 75
+    assert (root_home / "ESTOP").read_bytes() == operator
+
+
+def test_later_operator_pause_survives_owned_context(root_home):
+    from hermes_cli import update_window_guard as guard
+    from hermes_cli.subcommands.pause import cmd_pause
+    with guard._paused_dispatch("t"):
+        cmd_pause(SimpleNamespace(reason="new operator pause"))
+        original = (root_home / "ESTOP").read_bytes()
+    assert (root_home / "ESTOP").read_bytes() == original
+
+
+@pytest.mark.parametrize("contents", [b"", b"not json", b"[]", b'{"reason":"update window drain"}',
+    b'{"reason":"update window drain","owner":{"kind":"other","pid":1073741824,"create_time":1}}',
+    b'{"reason":"update window drain","owner":{"kind":"update_window_guard","pid":true,"create_time":1}}',
+    b'{"reason":"update window drain","owner":{"kind":"update_window_guard","pid":1073741824,"create_time":NaN}}',
+])
+def test_unrecognized_pause_never_grants_reclaim(root_home, contents):
+    from hermes_cli import update_window_guard as guard
+    pause = root_home / "ESTOP"
+    pause.write_bytes(contents)
+    with guard._paused_dispatch("t"):
+        assert pause.read_bytes() == contents
+    assert pause.read_bytes() == contents
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("kind", ["directory", "dangling"])
+def test_unreadable_operator_pause_is_preserved(root_home, kind):
+    from hermes_cli import update_window_guard as guard
+    pause = root_home / "ESTOP"
+    if kind == "directory":
+        pause.mkdir()
+    else:
+        pause.symlink_to(root_home / "absent-operator-target")
+    before = pause.lstat()
+    with guard._paused_dispatch("t"):
+        assert pause.lstat() == before
+    assert pause.lstat() == before
+    assert not (root_home / "absent-operator-target").exists()
+
+
+def test_unverifiable_owner_preserved(root_home, monkeypatch):
+    import psutil
+    from hermes_cli import update_window_guard as guard
+    owner = _guard_owner()
+    original = json.dumps({"reason": "update window drain", "owner": owner}).encode()
+    (root_home / "ESTOP").write_bytes(original)
+    monkeypatch.setattr(guard.psutil, "Process", Mock(side_effect=psutil.AccessDenied(owner["pid"])))
+    with guard._paused_dispatch("t"):
+        pass
+    assert (root_home / "ESTOP").read_bytes() == original
+
+
 def test_override_arg_and_disabled_registered_defaults(root_home):
     import argparse
     from hermes_cli.config import DEFAULT_CONFIG

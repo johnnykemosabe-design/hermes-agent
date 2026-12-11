@@ -69,8 +69,21 @@ After admission, the gate uses the existing `hermes pause` mechanism with reason
 `update window drain`, then reads running tasks across the dispatcher's live
 boards without migrations or creating missing databases. It polls every 30 seconds
 (up to the remaining ceiling) and proceeds only at zero running tasks. It resumes
-its own pause on success, refusal, and exception exits. An existing operator pause
-is neither overwritten nor lifted; a later separately engaged pause is preserved.
+its own pause on success, refusal, and exception exits. During the drain, SIGTERM
+and SIGHUP first lift the guard's byte-identical sentinel, then terminate with the
+original signal (not an exception inside a git operation). SIGINT during the drain
+resumes the pause and defers with exit 75. Once admitted, the updater's existing
+SIGHUP-ignore protection remains in force; SIGTERM still cleans up its own pause.
+Previous signal handlers are restored when the guard exits.
+
+The guard stamps its pause with an internal owner token (PID and process start
+time). A later guarded run may reclaim that token only when the owner is proven
+dead, including PID reuse after SIGKILL or a host restart. Unknown/unreadable
+owner state fails safe. An operator pause (including one with the same reason but
+no guard token), a different reason, or a live guard owner's pause is neither
+overwritten nor lifted. A later separately engaged pause is preserved byte-for-byte.
+SIGKILL and power loss cannot run cleanup; recovery waits for a later guarded run
+that reaches the drain, or an explicit operator `hermes resume`.
 
 A refusal prints one line, exits **75 (EX_TEMPFAIL)**, and records an update receipt
 with `outcome: deferred` and `deferred_reason: window | pin | drain_ceiling`.

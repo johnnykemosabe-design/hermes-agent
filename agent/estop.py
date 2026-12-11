@@ -62,10 +62,12 @@ def is_engaged() -> bool:
     return saw_stat_error
 
 
-def engage(reason: Optional[str] = None) -> Path:
-    """Create the ESTOP sentinel. Idempotent; re-engaging updates the file."""
+def engage(reason: Optional[str] = None, *, owner: Optional[dict] = None) -> Path:
+    """Create the ESTOP sentinel, optionally identifying a recoverable internal owner."""
     path = sentinel_path()
     payload = {"engaged_at": datetime.now(UTC).isoformat(), "reason": reason or None}
+    if owner is not None:
+        payload["owner"] = owner
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

@@ -7,14 +7,20 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from io import StringIO
 from pathlib import Path
+import json
+import math
+import os
 import re
+import signal
 import sqlite3
+import threading
 import subprocess
 from time import monotonic, sleep
 from typing import NoReturn
 from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
+import psutil
 
 from hermes_cli.config_backend import ConfigBackendUnavailable
 
@@ -183,6 +189,79 @@ def count_running() -> int:
     return total
 
 
+def _dead_pause_owner(contents: bytes) -> bool:
+    try:
+        state = json.loads(contents)
+        if not isinstance(state, dict) or state.get("reason") != "update window drain":
+            return False
+        owner = state.get("owner")
+        if not isinstance(owner, dict) or owner.get("kind") != "update_window_guard":
+            return False
+        pid, created = owner.get("pid"), owner.get("create_time")
+        if type(pid) is not int or pid <= 0 or type(created) not in (int, float):
+            return False
+        if not math.isfinite(created) or created <= 0:
+            return False
+        return psutil.Process(pid).create_time() != created
+    except psutil.NoSuchProcess:
+        return True
+    except (ValueError, OverflowError, UnicodeError, OSError, psutil.Error):
+        # Unknown identity/liveness is not proof of death.
+        return False
+
+
+@contextmanager
+def _pause_exit_signals(resume):
+    # Python can install handlers only on the main thread. Non-CLI callers
+    # still get the normal finally cleanup and the dead-owner recovery token.
+    previous = {}
+    mask = None
+    def ready():
+        nonlocal mask
+        if mask is not None:
+            original, mask = mask, None
+            signal.pthread_sigmask(signal.SIG_SETMASK, original)
+    def terminate(signum, frame):
+        try:
+            resume()
+        finally:
+            # Preserve signal termination, not an exception in the git transaction.
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if signum is None:
+                    continue
+                old = signal.getsignal(signum)
+                # Never undo hangup protection already installed by the updater.
+                if signum == getattr(signal, "SIGHUP", None) and old == signal.SIG_IGN:
+                    continue
+                previous[signum] = old
+                signal.signal(signum, terminate)
+            if previous and hasattr(signal, "pthread_sigmask"):
+                # Defer delivery until pause creation and byte capture finish.
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
+        yield ready
+    finally:
+        try:
+            ready()
+        finally:
+            for signum, old in previous.items():
+                signal.signal(signum, old)
+
+
+def _created_pause_bytes(sentinel: Path, owner: dict, override) -> bytes:
+    contents = sentinel.read_bytes()
+    try:
+        state = json.loads(contents)
+    except (ValueError, UnicodeError):
+        state = None
+    if not isinstance(state, dict) or state.get("owner") != owner or state.get("reason") != "update window drain":
+        _defer("drain_ceiling", "dispatch pause changed during engagement", override)
+    return contents
+
+
 @contextmanager
 def _paused_dispatch(override):
     from agent.runtime_scope import bind_profile_scope
@@ -194,31 +273,51 @@ def _paused_dispatch(override):
     try:
         sentinel.lstat()
     except FileNotFoundError:
-        already_paused = False
+        existing = None
     else:
-        already_paused = True
-    if already_paused:
-        # A pause predating this update is the operator's, not ours to clear or overwrite.
-        yield
-        return
-    ours = None
-    try:
         try:
+            existing = sentinel.read_bytes()
+        except OSError:
+            # Unreadable and dangling operator sentinels are still pauses.
+            yield
+            return
+    if existing is not None:
+        # Only a positively dead, recognized guard owner grants reclaim authority.
+        if _dead_pause_owner(existing):
             with bind_profile_scope(root, hydrate_secrets=False), redirect_stdout(StringIO()):
-                cmd_pause(Namespace(reason="update window drain"))
-            ours = sentinel.read_bytes()  # engage() is best-effort: prove it actually paused.
-        except OSError as exc:
-            _defer("drain_ceiling", f"cannot pause dispatch: {exc}", override)
-        yield
-    finally:
+                if sentinel.read_bytes() == existing:
+                    cmd_resume(Namespace())
+        if sentinel.exists():
+            yield
+            return
+    owner = {"kind": "update_window_guard", "pid": os.getpid(),
+             "create_time": psutil.Process().create_time()}
+    ours = None
+    def resume():
         with bind_profile_scope(root, hydrate_secrets=False), redirect_stdout(StringIO()):
             try:
                 current = sentinel.read_bytes()
             except FileNotFoundError:
                 current = None
             # Do not lift a later, separately engaged operator pause.
-            if ours is None or current is None or current == ours:
+            if ours is not None and current == ours:
                 cmd_resume(Namespace())
+    with _pause_exit_signals(resume) as ready:
+        try:
+            try:
+                with bind_profile_scope(root, hydrate_secrets=False), redirect_stdout(StringIO()):
+                    cmd_pause(Namespace(reason="update window drain", _owner=owner))
+                ours = _created_pause_bytes(sentinel, owner, override)
+                ready()
+            except OSError as exc:
+                # A failed engagement still owes the existing best-effort resume.
+                with bind_profile_scope(root, hydrate_secrets=False), redirect_stdout(StringIO()):
+                    if not sentinel.exists():
+                        cmd_resume(Namespace())
+                _defer("drain_ceiling", f"cannot pause dispatch: {exc}", override)
+            yield
+        finally:
+            resume()
 
 
 def _drain(ceiling: float, override: str | None):
@@ -263,6 +362,8 @@ def update_guard(args, project_root: Path):
     with _paused_dispatch(override):
         try:
             _drain(MaintenanceWindow.parse(updates["maintenance_window"]).drain_ceiling_s, override)
+        except KeyboardInterrupt:
+            _defer("drain_ceiling", "kanban drain interrupted", override)
         except (OSError, sqlite3.Error) as exc:
             _defer("drain_ceiling", f"cannot read kanban drain state: {exc}", override)
         yield
