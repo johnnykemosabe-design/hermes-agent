@@ -281,7 +281,7 @@ _NATIVE, _NATIVE_WORK, _CUSTOM, _CUSTOM_WORK, _LOOSE = (
     ".hermes", ".hermes/profiles/work", "custom", "custom/profiles/work", ".hermes/loose-home")
 
 
-def run_enable_command_case(tmp_path, monkeypatch, inspected, launch, shell, sticky):
+def run_enable_command_case(tmp_path, monkeypatch, inspected, launch, shell, sticky, *, cli_module="hermes_cli.main"):
     import re
     import subprocess
     import sys
@@ -319,7 +319,7 @@ def run_enable_command_case(tmp_path, monkeypatch, inspected, launch, shell, sti
     if told:
         env["HERMES_HOME"] = told.group(1)
     command = re.search(r"`hermes (.+?)`", notice).group(1).split()
-    run = subprocess.run([sys.executable, "-m", "hermes_cli.main", *command], cwd=repo, env=env,
+    run = subprocess.run([sys.executable, "-m", cli_module, *command], cwd=repo, env=env,
                          capture_output=True, text=True, timeout=120, check=False)
 
     assert run.returncode == 0, (notice, run.stdout, run.stderr)
