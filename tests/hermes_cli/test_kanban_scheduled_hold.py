@@ -96,3 +96,25 @@ def test_successful_cli_hold_records_one_comment_after_transition(board):
         comments = kb.list_comments(conn, tid)
         assert len(comments) == 1
         assert comments[0].body == "BLOCKED: owner hold"
+
+
+@pytest.mark.parametrize("operation,source", [
+    ("block", "done"), ("block", "stale_run"), ("schedule", "done"),
+])
+def test_refused_kernel_transition_leaves_events_and_runs_unchanged(board, operation, source):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="refused", assignee="maker")
+        if source == "done":
+            assert kb.complete_task(conn, tid, result="finished")
+        else:
+            assert kb.claim_task(conn, tid, claimer="maker")
+        events_before = len(kb.list_events(conn, tid))
+        runs_before = len(kb.list_runs(conn, tid))
+        if operation == "schedule":
+            ok = kb.schedule_task(conn, tid, until="2099-01-02T03:04:05Z", reason="refused")
+        else:
+            ok = kb.block_task(conn, tid, kind="needs_input", reason="refused",
+                               expected_run_id=-1 if source == "stale_run" else None)
+        assert ok is False
+        assert len(kb.list_events(conn, tid)) == events_before
+        assert len(kb.list_runs(conn, tid)) == runs_before

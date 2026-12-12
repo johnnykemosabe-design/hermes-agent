@@ -60,6 +60,54 @@ def test_bulk_invalid_override_does_not_commit_other_fields(client):
         assert (task.status, task.priority) == ("ready", 3)
 
 
+def test_bulk_clear_model_with_provider_refuses_before_completion(client):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="pending", assignee="maker", priority=3)
+    r = client.post("/api/plugins/kanban/tasks/bulk", json={
+        "ids": [tid], "status": "done", "summary": "built", "priority": 7,
+        "clear_model_override": True, "provider_override": "openrouter"})
+    assert r.status_code == 200, r.text
+    entry = r.json()["results"][0]
+    assert entry["ok"] is False and "provider_override requires a model_override" in entry["error"]
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.priority, task.model_override, task.provider_override) == (
+            "ready", 3, None, None)
+
+
+def test_bulk_archived_override_refuses_before_assignment_and_priority(client):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="old", assignee="maker", priority=3)
+        assert kb.archive_task(conn, tid, reason="obsolete")
+    r = client.post("/api/plugins/kanban/tasks/bulk", json={
+        "ids": [tid], "status": "ready", "priority": 7,
+        "assignee": "checker", "reasoning_effort": "high"})
+    assert r.status_code == 200, r.text
+    entry = r.json()["results"][0]
+    assert entry["ok"] is False and "cannot set overrides on archived task" in entry["error"]
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.priority, task.assignee, task.reasoning_effort) == (
+            "archived", 3, "maker", None)
+
+
+def test_dashboard_operator_block_stops_run_as_hold(client):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="owner hold", assignee="maker")
+        assert kb.claim_task(conn, tid, claimer="maker")
+        assert kb.block_task(conn, tid, kind="needs_input", expected_run_id=kb.get_task(conn, tid).current_run_id)
+        assert kb.unblock_task(conn, tid)
+        assert kb.claim_task(conn, tid, claimer="maker")
+    r = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={
+        "status": "blocked", "block_reason": "HOLD"})
+    assert r.status_code == 200, r.text
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.block_recurrences) == ("blocked", 0)
+        event = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
+        assert event.payload["loop_counted"] is False
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_dashboard_archive_forwards_reason_and_successor_links(client, bulk):
     with kbc.connect_closing() as conn:

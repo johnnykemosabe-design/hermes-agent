@@ -605,7 +605,8 @@ _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True,
         child_dispositions=p.child_dispositions),
-    "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
+    "blocked": lambda conn, tid, p: kanban_db.block_task(
+        conn, tid, reason=getattr(p, "block_reason", None), operator_hold=True),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "review": lambda conn, tid, p: kanban_db.request_review(
         conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
@@ -861,8 +862,6 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     refusal cannot leave a partial change on this card.
     """
     try:
-        if payload.assignee is not None:
-            kanban_db._canonical_assignee(payload.assignee or None)
         if payload.clear_model_override or payload.model_override is not None:
             kanban_db._validate_model_override(
                 None if payload.clear_model_override else payload.model_override,
