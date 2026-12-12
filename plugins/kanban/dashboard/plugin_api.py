@@ -543,6 +543,10 @@ class UpdateTaskBody(BaseModel):
     # Handoff fields forwarded to complete_task on -> 'done' (parity with ``hermes kanban complete``).
     summary: Optional[str] = None
     metadata: Optional[dict] = None
+    child_dispositions: Optional[dict] = None
+    reason: Optional[str] = None
+    superseded_by: Optional[str] = None
+    continues_with: Optional[str] = None
     # In a PATCH ``None`` means "field not sent", so ``clear_*=True`` is the explicit clear signal.
     # ``reasoning_effort="none"`` is a VALUE (thinking off); it is cleared separately so
     # dropping a model override doesn't silently reset the depth.
@@ -562,6 +566,10 @@ class BulkTaskBody(BaseModel):
     result: Optional[str] = None
     summary: Optional[str] = None
     metadata: Optional[dict] = None
+    child_dispositions: Optional[dict] = None
+    reason: Optional[str] = None
+    superseded_by: Optional[str] = None
+    continues_with: Optional[str] = None
     reclaim_first: bool = False
     # Same semantics as UpdateTaskBody.
     model_override: Optional[str] = None
@@ -595,7 +603,8 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
 # detection) and ``done`` pass ``force=True``: a dashboard action is a human override of a live worker claim.
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
-        conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
+        conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True,
+        child_dispositions=p.child_dispositions),
     "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "review": lambda conn, tid, p: kanban_db.request_review(
@@ -640,12 +649,17 @@ _OVERRIDE_OPS = (
 def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
-    s = payload.status
+    s = payload.status or ""
     if s == "archived":
-        ok = kanban_db.archive_task(conn, task_id)
+        with _map_errors(409, kanban_db.closure_error_type()):
+            ok = kanban_db.archive_task(conn, task_id, reason=payload.reason,
+                                        superseded_by=payload.superseded_by,
+                                        continues_with=payload.continues_with,
+                                        child_dispositions=payload.child_dispositions)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            with _map_errors(409, kanban_db.closure_error_type()):
+                ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -694,15 +708,26 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        _require_task(conn, task_id)
+        task = _require_task(conn, task_id)
+        # On close, validate/defer reassignment until custody has passed. Otherwise a
+        # refused disposition leaves a committed assignee change on an open card.
+        close_assignee_deferred = payload.assignee is not None and payload.status in ("done", "archived")
+        if close_assignee_deferred:
+            with _map_errors(400, ValueError):
+                kanban_db._canonical_assignee(payload.assignee or None)
+            if task.status == "running" and task.claim_lock is not None:
+                raise _conflict(f"cannot reassign {task_id}: currently running (claimed)")
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
-        if payload.assignee is not None and not review_assignee_deferred:
+        if payload.assignee is not None and not review_assignee_deferred and not close_assignee_deferred:
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         if payload.status is not None:
             _patch_status(conn, task_id, payload, review_assignee_deferred)
+        if close_assignee_deferred:
+            with _map_errors(409, RuntimeError):
+                _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
                 with _map_errors(400, ValueError, RuntimeError):
@@ -832,12 +857,16 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not kanban_db.archive_task(conn, tid):
+    if payload.archive and not kanban_db.archive_task(
+            conn, tid, reason=payload.reason, superseded_by=payload.superseded_by,
+            continues_with=payload.continues_with, child_dispositions=payload.child_dispositions):
         entry.update(ok=False, error="archive refused")
+        return
     if payload.status is not None and not payload.archive:
         s = payload.status
         if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
             entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
+            return
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first

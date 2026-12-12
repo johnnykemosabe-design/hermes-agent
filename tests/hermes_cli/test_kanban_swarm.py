@@ -230,6 +230,7 @@ def test_swarm_verifier_and_synthesis_are_dependency_gated(tmp_path):
             created.worker_ids[0],
             summary="A done",
             metadata={"confidence": 0.8},
+            child_dispositions={created.verifier_id: {"keep": "reviewer:2099-01-01"}},
         )
         kb.recompute_ready(conn)
         verifier = kb.get_task(conn, created.verifier_id)
@@ -239,7 +240,8 @@ def test_swarm_verifier_and_synthesis_are_dependency_gated(tmp_path):
         assert verifier.status == "todo"
         assert synthesizer.status == "todo"
 
-        kb.complete_task(conn, created.worker_ids[1], summary="B done")
+        kb.complete_task(conn, created.worker_ids[1], summary="B done",
+                         child_dispositions={created.verifier_id: {"keep": "reviewer:2099-01-01"}})
         kb.recompute_ready(conn)
         verifier = kb.get_task(conn, created.verifier_id)
         synthesizer = kb.get_task(conn, created.synthesizer_id)
@@ -253,6 +255,7 @@ def test_swarm_verifier_and_synthesis_are_dependency_gated(tmp_path):
             created.verifier_id,
             summary="Verified both branches",
             metadata={"gate": "pass"},
+            child_dispositions={created.synthesizer_id: {"keep": "writer:2099-01-01"}},
         )
         kb.recompute_ready(conn)
         synthesizer = kb.get_task(conn, created.synthesizer_id)

@@ -22,7 +22,7 @@ from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
-    KANBAN_ATTACH_SCHEMA,
+    KANBAN_ARCHIVE_SCHEMA, KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
@@ -373,6 +373,12 @@ def _redact_metadata(metadata: dict) -> dict:
     """Redact leaf-by-leaf: a whole-JSON pass can eat a string's closing quote and fail to re-parse."""
     from agent.redact_structured import redact_structured
     return redact_structured(metadata)
+
+
+def _child_dispositions(args: dict) -> Optional[dict]:
+    raw = args.get('child_dispositions')
+    _check(raw is None or isinstance(raw, dict), 'child_dispositions must be an object keyed by child id')
+    return _redact_metadata(raw) if isinstance(raw, dict) else None
 
 
 def _coerce_str_list(value: Any, name: str, what: str, *, strip: bool = False):
@@ -773,11 +779,25 @@ def _handle_complete(args: dict, **kw) -> str:
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
+        dispositions = _child_dispositions(args)
+        if os.environ.get('HERMES_KANBAN_TASK') and dispositions:
+            for child_id, entry in dispositions.items():
+                action = next((key for key in ('archive_child', 'reparent')
+                               if isinstance(entry, dict) and key in entry), None)
+                if action or (isinstance(entry, dict) and
+                              ('superseded_by' in entry or 'continues_with' in entry)):
+                    child = kb.get_task(conn, child_id)
+                    assignee = child.assignee if child else 'unknown'
+                    raise _Reject(
+                        f"worker cannot {action or 'supersede'} child {child_id} "
+                        f"(assignee: {assignee}); child_dispositions on a worker may only use keep. "
+                        "Ask a non-worker orchestrator/human to change custody.")
         _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
-                created_cards=created_cards, expected_run_id=_worker_run_id(tid))
+                created_cards=created_cards, expected_run_id=_worker_run_id(tid),
+                child_dispositions=dispositions)
         except kb.ArtifactPreservationError as artifact_err:
             # Structured rejection — surface the phantom ids so the worker can retry with a corrected list
             # or drop the field. Audit event already landed in the DB. The task itself was NOT mutated (the
@@ -1295,6 +1315,21 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         return False
 
 
+@_kanban_handler('kanban_archive')
+def _handle_archive(args: dict, **kw) -> str:
+    """Operator closure; workers may dispose only their own children at completion."""
+    _reject_delegated_child_mutation('kanban_archive')
+    _require_orchestrator_tool('kanban_archive')
+    tid = _require_text(args, 'task_id')
+    with _board(args.get('board')) as (kb, conn):
+        ok = kb.archive_task(
+            conn, tid, reason=_redact_opt(args.get('reason')),
+            superseded_by=args.get('superseded_by'), continues_with=args.get('continues_with'),
+            child_dispositions=_child_dispositions(args))
+        _check(ok, f'could not archive {tid} (unknown or already archived)')
+        return _ok(task_id=tid, status=kb.get_task(conn, tid).status)
+
+
 @_kanban_handler("kanban_unblock")
 def _handle_unblock(args: dict, **kw) -> str:
     """Transition a blocked task to ready, or todo while parents remain open."""
@@ -1329,11 +1364,12 @@ def _handle_link(args: dict, **kw) -> str:
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
-_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
+_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_archive"})
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
+    ('kanban_archive', KANBAN_ARCHIVE_SCHEMA, _handle_archive, '📦'),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
     ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
     ("kanban_request_review", KANBAN_REQUEST_REVIEW_SCHEMA, _handle_request_review, "👀"),

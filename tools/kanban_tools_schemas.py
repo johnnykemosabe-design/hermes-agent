@@ -90,6 +90,37 @@ KANBAN_LIST_SCHEMA = _schema(
     [],
 )
 
+_CHILD_DISPOSITIONS = {
+    'type': 'object',
+    'description': (
+        'Required for every open child when closing a card. Key by child id; each value has exactly one '
+        'action: reparent=<existing open parent>, archive_child=<reason>, or keep=<owner>:<YYYY-MM-DD>. '
+        'Include descendants of archived children in the same map. Workers may only keep children; '
+        'reparent/archive_child and SUPERSEDED require a non-worker orchestrator/human. SUPERSEDED '
+        'archive_child entries also require superseded_by and continues_with (card id or none:<reason>).'
+    ),
+    'additionalProperties': {
+        'type': 'object',
+        'properties': {name: {'type': 'string'} for name in
+                       ('reparent', 'keep', 'archive_child', 'superseded_by', 'continues_with')},
+        'additionalProperties': False,
+    },
+}
+
+KANBAN_ARCHIVE_SCHEMA = _schema(
+    'kanban_archive',
+    'Archive a card with explicit child custody. Orchestrator-only. Closing or superseding a card = '
+    'dispose every child + name the continuation. SUPERSEDED reasons require both successor links.',
+    {
+        'task_id': _prop('string', 'Required exact task id on this board.'),
+        'reason': _prop('string', 'Archive reason. SUPERSEDED (case-insensitive) requires both links.'),
+        'superseded_by': _prop('string', 'Existing card id or qualified PR: owner/repo#123 or GitHub pull URL.'),
+        'continues_with': _prop('string', 'Existing open continuation card id, or none:<reason>.'),
+        'child_dispositions': _CHILD_DISPOSITIONS,
+    },
+    ['task_id'],
+)
+
 KANBAN_COMPLETE_SCHEMA = _schema(
     "kanban_complete",
     (
@@ -143,6 +174,7 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "did not create any cards."
             ),
         },
+        'child_dispositions': _CHILD_DISPOSITIONS,
         "artifacts": {
             "type": "array",
             "items": {"type": "string"},

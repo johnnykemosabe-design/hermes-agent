@@ -149,7 +149,7 @@ The dashboard view, filtered by `auth-project`:
 
 ![Pipeline view for a multi-role feature](/img/kanban-tutorial/08-pipeline-auth.png)
 
-The screenshot uses the **pre-created downstream card** model: the implementation card has a dedicated reviewer child. In that model the engineer must call `kanban_complete` when implementation is ready so the reviewer child can leave `todo`. Never block the implementation parent merely to ask for review.
+The screenshot uses the **pre-created downstream card** model: the implementation card has a dedicated reviewer child. In that model the engineer calls `kanban_complete(summary="implementation ready", child_dispositions={reviewer_id: {"keep": "reviewer:2099-01-01"}})` so the reviewer child can leave `todo`. Use the actual reviewer's owner/date, not the example date. Completion without a disposition for **every open child** is refused; a worker may only `keep` children, never archive or reparent its checker. Never block the implementation parent merely to ask for review.
 
 For workflows where the same card owns implementation and review, use the first-class review lifecycle instead. The full implement → review → changes → re-review choreography is:
 

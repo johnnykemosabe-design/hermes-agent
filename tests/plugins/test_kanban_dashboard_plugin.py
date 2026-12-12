@@ -266,7 +266,8 @@ def test_reopening_parent_demotes_ready_child(client):
 
     r = client.patch(
         f"/api/plugins/kanban/tasks/{parent['id']}",
-        json={"status": "done", "result": "done", "summary": "done"},
+        json={"status": "done", "result": "done", "summary": "done",
+              "child_dispositions": {child["id"]: {"keep": "reviewer:2099-01-01"}}},
     )
     assert r.status_code == 200
 
@@ -334,7 +335,8 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
 
     response = client.patch(
         f"/api/plugins/kanban/tasks/{parent_id}",
-        json={"status": "done", "result": "done", "summary": "done"},
+        json={"status": "done", "result": "done", "summary": "done",
+              "child_dispositions": {child_id: {"keep": "reviewer:2099-01-01"}}},
     )
     assert response.status_code == 200, response.text
 
@@ -349,6 +351,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
             child_id,
             summary="approved after parent stabilized",
             expected_run_id=review.current_run_id,
+            child_dispositions={grandchild_id: {"keep": "writer:2099-01-01"}},
         )
         grandchild = kb.get_task(conn, grandchild_id)
         assert grandchild is not None
@@ -393,7 +396,8 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
 
     response = client.patch(
         f"/api/plugins/kanban/tasks/{parent_id}",
-        json={"status": "done", "result": "done", "summary": "done"},
+        json={"status": "done", "result": "done", "summary": "done",
+              "child_dispositions": {child_id: {"keep": "builder:2099-01-01"}}},
     )
     assert response.status_code == 200, response.text
     with kbc.connect() as conn:
@@ -680,6 +684,67 @@ def _gated_child(client):
         "/api/plugins/kanban/tasks", json={"title": "child", "parents": [parent["id"]]},
     ).json()["task"]
     return parent["id"], child["id"]
+
+@pytest.mark.parametrize('status', ['done', 'archived'])
+def test_patch_close_requires_and_accepts_dispositions(client, status):
+    parent, child = _gated_child(client)
+    url = f"/api/plugins/kanban/tasks/{parent}"
+    refused = client.patch(url, json={"status": status, "summary": "built"})
+    assert refused.status_code == 409, refused.text
+    assert f"{child} (todo)" in refused.json()["detail"]
+    response = client.patch(url, json={"status": status, "summary": "built",
+                                       "child_dispositions": {child: {"keep": "reviewer:2099-01-01"}}})
+    assert response.status_code == 200, response.text
+    assert response.json()["task"]["status"] == status
+    assert client.get(f"/api/plugins/kanban/tasks/{child}").json()["task"]["status"] == "ready"
+
+
+@pytest.mark.parametrize('archive', [False, True])
+def test_bulk_close_forwards_dispositions_and_reports_refusals(client, archive):
+    parent, child = _gated_child(client)
+    url = "/api/plugins/kanban/tasks/bulk"
+    body = {"ids": [parent], "archive": archive, "status": None if archive else "done",
+            "summary": "built"}
+    refused = client.post(url, json=body)
+    assert refused.status_code == 200
+    assert f"{child} (todo)" in refused.json()["results"][0]["error"]
+    body["child_dispositions"] = {child: {"keep": "reviewer:2099-01-01"}}
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["results"] == [{"id": parent, "ok": True}]
+    assert client.get(f"/api/plugins/kanban/tasks/{child}").json()["task"]["status"] == "ready"
+
+
+def test_bulk_refusal_does_not_apply_other_mutations_to_that_card(client):
+    _, child = _gated_child(client)
+    before = client.get(f"/api/plugins/kanban/tasks/{child}").json()["task"]
+    response = client.post("/api/plugins/kanban/tasks/bulk", json={
+        "ids": [child], "status": "done", "summary": "built", "assignee": "changed", "priority": 7})
+    assert response.status_code == 200
+    assert response.json()["results"][0]["ok"] is False
+    after = client.get(f"/api/plugins/kanban/tasks/{child}").json()["task"]
+    assert (after["status"], after["assignee"], after["priority"]) == (
+        before["status"], before["assignee"], before["priority"])
+
+
+def test_dashboard_rejects_invalid_disposition_without_closing(client):
+    parent, child = _gated_child(client)
+    before = client.get(f"/api/plugins/kanban/tasks/{parent}").json()["task"]
+    response = client.patch(f"/api/plugins/kanban/tasks/{parent}", json={
+        "status": "done", "summary": "built", "assignee": "changed",
+        "child_dispositions": {child: {"keep": "not-an-owner-date"}}})
+    assert response.status_code == 409, response.text
+    assert "keep must be owner:YYYY-MM-DD" in response.json()["detail"]
+    unchanged = client.get(f"/api/plugins/kanban/tasks/{parent}").json()["task"]
+    assert unchanged["status"] == "ready"
+    assert unchanged["assignee"] == before["assignee"]
+    accepted = client.patch(f"/api/plugins/kanban/tasks/{parent}", json={
+        "status": "done", "summary": "built", "assignee": "changed",
+        "child_dispositions": {child: {"keep": "reviewer:2099-01-01"}}})
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["task"]["status"] == "done"
+    assert accepted.json()["task"]["assignee"] == "changed"
+
 
 def test_patch_done_or_review_refused_by_open_parent_names_it(client):
     """A completion refused by the dependency gate must say which parent is open,
