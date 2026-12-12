@@ -855,8 +855,31 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
 
 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
-    """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
-    remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
+    """Each id is independent: a refusal stops this card, not the sibling cards.
+
+    Validate non-custody fields before any status or assignment write so their
+    refusal cannot leave a partial change on this card.
+    """
+    try:
+        if payload.assignee is not None:
+            kanban_db._canonical_assignee(payload.assignee or None)
+        if payload.clear_model_override or payload.model_override is not None:
+            kanban_db._validate_model_override(
+                None if payload.clear_model_override else payload.model_override,
+                payload.provider_override,
+            )
+        if payload.clear_reasoning_effort or payload.reasoning_effort is not None:
+            kanban_db.normalize_reasoning_effort(
+                None if payload.clear_reasoning_effort else payload.reasoning_effort)
+        current = kanban_db.get_task(conn, tid)
+        if any(wanted(payload) for wanted, _, _ in _OVERRIDE_OPS) and (
+            payload.archive or payload.status == "archived"
+            or (current is not None and current.status == "archived")
+        ):
+            raise ValueError("cannot set overrides on archived task")
+    except (ValueError, RuntimeError) as exc:
+        entry.update(ok=False, error=str(exc))
+        return
     if payload.archive and not kanban_db.archive_task(
             conn, tid, reason=payload.reason, superseded_by=payload.superseded_by,
             continues_with=payload.continues_with, child_dispositions=payload.child_dispositions):
@@ -873,8 +896,10 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
                   else kanban_db.assign_task(conn, tid, payload.assignee or None))
             if not ok:
                 entry.update(ok=False, error="assign refused")
+                return
         except RuntimeError as e:
             entry.update(ok=False, error=str(e))
+            return
     if payload.priority is not None:
         _set_priority(conn, tid, payload.priority, board)
     for wanted, apply, refused in _OVERRIDE_OPS:

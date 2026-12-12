@@ -80,6 +80,7 @@ Call `kanban_show` and identify:
 
 - the original task body and acceptance criteria;
 - the latest implementation summary and structured metadata;
+- open children and their status, owner, and dependency handoff;
 - changed files, commit identifiers, and test evidence;
 - comments and decisions from earlier runs;
 - findings from prior review rounds.
@@ -117,7 +118,11 @@ kanban_complete(
 )
 ```
 
-Include the exact checks that passed and any bounded caveat that does not block acceptance.
+Include the exact checks that passed and any bounded caveat that does not block acceptance. Completion
+refuses open children without a per-child `child_dispositions` map. Where the tool exposes it,
+keep each open checker/QA/release child with `{child_id: {"keep": "owner:YYYY-MM-DD"}}`;
+completion then releases that child through the dependency edge. Do not archive or reparent a child
+just to make approval pass: those dispositions are refused on the worker path and require an operator.
 
 #### Request changes
 
