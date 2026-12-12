@@ -82,6 +82,8 @@ async def worker_request(connection, ref, params, *, operation):
         raise AuthorityRefusal('permission_denied')
     await asyncio.to_thread(_verify, connection, ref, params, claim)
     require_serving(authority)
+    from gateway.worker_receipts.failure import observe_request
+    observe_request(authority, params, 'worker.' + operation)
     if operation == 'adopt':
         return asdict(await authority_persistence(authority).aio.worker_executions.adopt(
             epoch=authority.epoch, **scope, adoption_secret=claim))

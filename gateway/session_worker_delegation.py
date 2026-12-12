@@ -77,6 +77,8 @@ async def worker_delegation_request(connection, ref, params):
         raise AuthorityRefusal('permission_denied')
     await asyncio.to_thread(_verify, connection, ref, params, claim)
     require_serving(authority)
+    from gateway.worker_receipts.failure import observe_request
+    observe_request(authority, params, 'worker.persist')
 
     from gateway.session_persistence import authority_persistence
     store = authority_persistence(authority)

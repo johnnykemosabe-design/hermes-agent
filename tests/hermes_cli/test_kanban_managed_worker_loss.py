@@ -49,6 +49,9 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # This synthetic source checkout is not a packaged payload. The native
+    # process-classifier fence must not probe its parent outside the source root.
+    monkeypatch.setattr("pm.environments.own_cli_command_name", lambda: "hermes")
     kb.init_db()
     conn = kbc.connect()
     ledger = tmp_path / "state.db"
@@ -265,11 +268,16 @@ def _owner_policy(board, tid, run_id):
 
 
 @pytest.mark.asyncio
-async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_it(board):
+async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_it(board, monkeypatch):
     """Through the gateway's loss handler: a Stop, a superseded generation or a cancellation
     records nothing; a real loss leaves one worker_lost event that the next tick books."""
     import asyncio
+    import sys
+    import types
     from types import SimpleNamespace
+    # The loss handler does not launch a worker; keep bootstrap's dependency
+    # activation out of this isolated-board test (and the real Hermes home).
+    monkeypatch.setitem(sys.modules, 'hermes_bootstrap', types.ModuleType('hermes_bootstrap'))
     from gateway.session_managed_worker import _record_lost_attempt
     run_id = board.running("t_owner", claim_expires_in=900, heartbeat_age=30)
     policy = _owner_policy(board, "t_owner", run_id)
@@ -291,6 +299,60 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     assert board.state("t_owner")["consecutive_failures"] == 1
 
 
+def test_over_75s_receipt_gets_a_classified_normal_retry_without_resend(board, tmp_path, monkeypatch):
+    """A verified, unknown-outcome receipt charges one run without tripping the wave breaker."""
+    from types import SimpleNamespace
+    from agent import runtime_session_store as runtime
+    from agent.runtime_session import deadline
+    from gateway.session_kanban import record_worker_loss
+    from gateway.worker_receipts.failure import observe_request, verified_category, worker_error_fields
+
+    clock = SimpleNamespace(now=1000.0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr(runtime, 'time', fake_time)
+    monkeypatch.setattr(deadline, 'time', fake_time)
+    sent = []
+
+    class DelayedLink:
+        reader = SimpleNamespace(is_alive=lambda: True)
+        ws = SimpleNamespace(close=lambda: None)
+
+        def send(self, request_id, message):
+            sent.append(json.loads(message))
+
+        def receive(self, timeout):
+            clock.now += min(timeout, 76)
+            raise runtime.WorkerReceiptTimeout('worker_receipt_timeout')
+
+    pid = _absent_pid()
+    run_id = board.running('t_delayed', worker_pid=pid, claim_expires_in=900)
+    policy = _owner_policy(board, 't_delayed', run_id)
+    scope = dict(session_id='s', execution_id='e', generation=1, pid=pid, birth=1.0)
+    rpc = runtime.WorkerRPC(tmp_path)
+    rpc.link = DelayedLink()
+    store = runtime.RuntimeSessionStore(rpc, scope, tmp_path / 'outbox')
+    try:
+        with pytest.raises(runtime.WorkerReceiptTimeout) as lost:
+            store.refresh_session_turn_lease('s', 'holder')
+        assert clock.now == 1075 and len(sent) == 1
+        assert sent[0]['params']['operation'] == 'turn.renew'
+        assert store.journal['pending'][0]['sequence'] == 1
+        handle = SimpleNamespace(worker=(pid, 1.0), receipt_scope=scope)
+        authority = SimpleNamespace(_managed_workers={'s': handle})
+        observe_request(authority, {**scope, 'sequence': 1}, 'worker.persist')
+        frame = {'type': 'error', **worker_error_fields(lost.value)}
+        category = verified_category(handle, scope, frame)
+        assert category == 'worker_receipt_transport_timeout'
+        record_worker_loss(policy, frame['reason'], pid=pid, bound=True, failure_category=category)
+        board.tick(failure_limit=2)
+        assert board.state('t_delayed')['status'] == 'ready'
+        assert board.state('t_delayed')['consecutive_failures'] == 1
+        assert board.run(run_id)['outcome'] == 'crashed'
+        assert len(sent) == 1
+    finally:
+        store._outbox_owner.close()
+
+
 def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     """The owner's note is run-scoped: it may never be evidence about a LATER attempt."""
     from gateway.session_kanban import record_worker_loss
@@ -306,3 +368,182 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+@pytest.mark.parametrize('category, expected', [
+    ('worker_receipt_transport_timeout', 'ready'),
+    ('unrecognized_timeout', 'blocked'),
+    (None, 'blocked'),
+])
+def test_only_owner_classified_receipt_timeouts_keep_the_normal_wave_budget(board, category, expected):
+    runs = []
+    for index, pid in enumerate([3800000, 3800001, 3800002, 3800003]):
+        tid = f't_wave_{index}'
+        run = board.running(tid, worker_pid=pid)
+        lock = board.state(tid)['claim_lock']
+        payload = {'reason': 'managed_worker_failed', 'claim_lock': lock,
+                   'run_id': run, 'pid': pid, 'bound': False}
+        if category is not None:
+            payload['failure_category'] = category
+        board.event(tid, run, 'worker_lost', payload, NOW - 90)
+        runs.append((tid, run))
+    board.conn.commit()
+    board.tick()
+    for tid, run in runs:
+        assert board.state(tid)['status'] == expected
+        assert board.state(tid)['consecutive_failures'] == 1
+        assert board.run(run)['outcome'] == 'crashed'
+        events = [json.loads(r[0]) for r in board.conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,))]
+        assert bool(events) is (expected == 'blocked')
+        if events:
+            assert events[-1]['sticky'] is True
+        elif category == 'worker_receipt_transport_timeout':
+            context = kb.build_worker_context(board.conn, tid)
+            assert 'Verify existing external effects before continuing' in context
+            retry = kb.claim_task(board.conn, tid, claimer=board.state(tid).get('claim_lock') or f'{HOST}:retry')
+            assert retry is not None
+            assert board.state(tid)['current_run_id'] != run
+
+
+@pytest.mark.parametrize('method', ['worker.adopt', 'worker.persist'])
+def test_over_deadline_wave_carries_verified_timeout_to_a_new_attempt(board, monkeypatch, tmp_path, method):
+    from types import SimpleNamespace
+    from agent import runtime_session_store as runtime
+    from agent.runtime_session import deadline as deadlines
+    from gateway.worker_receipts import failure
+    from gateway.session_kanban import record_worker_loss
+    from tests.agent.test_worker_receipt_deadline import DelayedLink
+    clock = SimpleNamespace(now=1000.0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    for module in (runtime, deadlines, failure):
+        monkeypatch.setattr(module, 'time', fake_time)
+    originals = []
+    for index in range(4):
+        tid = f't_deadline_{index}'
+        run = board.running(tid)
+        pid = board.state(tid)['worker_pid']
+        scope = dict(session_id='s', execution_id=f'e-{index}', generation=1, pid=pid, birth=1.0)
+        worker = SimpleNamespace(worker=(pid, 1.0), receipt_scope=scope)
+        owner = SimpleNamespace(_managed_workers={'s': worker})
+        params = scope | ({'sequence': 1} if method == 'worker.persist' else {})
+        failure.observe_request(owner, params, method)
+        rpc = runtime.WorkerRPC(tmp_path)
+        link = rpc.link = DelayedLink(clock, runtime._worker_rpc_patience_s() + 1)
+        store = None
+        try:
+            with pytest.raises(runtime.WorkerReceiptTimeout) as caught:
+                if method == 'worker.adopt':
+                    rpc(method, **scope)
+                else:
+                    store = runtime.RuntimeSessionStore(rpc, scope, tmp_path / f'outbox-{index}')
+                    store.refresh_session_turn_lease('s', 'holder', patience_s=runtime._worker_rpc_patience_s())
+            frame = {'type': 'error', **failure.worker_error_fields(caught.value)}
+            category = failure.verified_category(worker, scope, frame)
+            assert category == 'worker_receipt_transport_timeout'
+            assert len(link.sent) == 1
+            record_worker_loss(_owner_policy(board, tid, run), 'managed_worker_failed',
+                               pid=pid, bound=True, failure_category=category)
+            originals.append((tid, run))
+        finally:
+            if store is not None:
+                store._outbox_owner.close()
+            rpc.close()
+    board.tick()
+    for tid, run in originals:
+        assert board.state(tid)['status'] == 'ready'
+        assert board.state(tid)['consecutive_failures'] == 1
+        assert json.loads(board.run(run)['metadata'])['failure_category'] == 'worker_receipt_transport_timeout'
+        assert kb.claim_task(board.conn, tid, claimer=f'{HOST}:retry') is not None
+        assert board.state(tid)['current_run_id'] != run
+        # This is a real new synthetic attempt, not re-accounting the original run.
+        next_run = board.state(tid)['current_run_id']
+        request_id = f'kanban:["default","{tid}",{next_run}]'
+        seed_admission(board.store, 'sess-1', request_id, 'terminal', 'interrupted')
+        board.event(tid, next_run, 'owner_admitted', {
+            'db': str(board.ledger), 'session_id': 'sess-1', 'request_id': request_id,
+        }, NOW)
+        kbd._set_worker_pid(board.conn, tid, _absent_pid())
+        record_worker_loss(_owner_policy(board, tid, next_run), 'managed_worker_failed',
+                           pid=_absent_pid(), bound=True, failure_category='worker_receipt_transport_timeout')
+    board.tick()
+    for tid, _ in originals:
+        assert board.state(tid)['status'] == 'blocked'
+        assert board.state(tid)['consecutive_failures'] == kbd.DEFAULT_FAILURE_LIMIT
+        gave_up = json.loads(board.conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up' ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert gave_up['effective_limit'] == kbd.DEFAULT_FAILURE_LIMIT
+        assert not gave_up.get('sticky', False)
+
+
+@pytest.mark.parametrize('bound', [False, True])
+@pytest.mark.parametrize('admission', [('unknown', None), None])
+def test_classified_loss_waits_for_settlement_even_when_interpreter_is_dead(board, bound, admission):
+    tid = 't_unknown_timeout'
+    run = board.running(tid, admission=admission)
+    row = board.state(tid)
+    if bound:
+        board.event(tid, run, 'worker_bound', {'pid': row['worker_pid'], 'started_at': FINGERPRINT}, NOW - 100)
+    board.event(tid, run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': row['worker_pid'], 'bound': bound, 'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    assert board.state(tid)['status'] == 'running'
+    assert board.state(tid)['consecutive_failures'] == 0
+    assert kb.claim_task(board.conn, tid, claimer=f'{HOST}:retry') is None
+
+
+@pytest.mark.parametrize('phase,expected', [('build', 'ready'), ('review', 'review')])
+@pytest.mark.parametrize('limit,expected_failures', [(1, 'blocked'), (3, None)])
+def test_classified_wave_preserves_phase_and_task_retry_override(board, phase, expected, limit, expected_failures):
+    for index in range(4):
+        tid = f't_phase_{index}'
+        run = board.running(tid)
+        row = board.state(tid)
+        board.conn.execute('UPDATE tasks SET max_retries=? WHERE id=?', (limit, tid))
+        board.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='claimed'", (
+            json.dumps({'lock': row['claim_lock'], 'source_status': 'review' if phase == 'review' else 'ready'}), tid))
+        board.event(tid, run, 'worker_lost', {
+            'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+            'failure_category': 'worker_receipt_transport_timeout',
+        }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    for index in range(4):
+        assert board.state(f't_phase_{index}')['status'] == (expected_failures or expected)
+        assert board.state(f't_phase_{index}')['consecutive_failures'] == 1
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_classified_timeout_cannot_escape_failure_budget_through_stale_reclaim(board, bound):
+    tid = 't_stale_timeout'
+    run = board.running(tid, heartbeat_age=7200, dead_seconds=7200)
+    row = board.state(tid)
+    if bound:
+        board.event(tid, run, 'worker_bound', {'pid': row['worker_pid'], 'started_at': FINGERPRINT}, NOW - 7100)
+    board.event(tid, run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': row['worker_pid'], 'bound': bound, 'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 7000)
+    board.conn.commit()
+    kbd.dispatch_once(board.conn, max_spawn=0, stale_timeout_seconds=60)
+    assert board.run(run)['outcome'] == 'crashed'
+    assert board.state(tid)['consecutive_failures'] == 1
+    assert board.state(tid)['status'] == 'ready'
+
+
+def test_classified_adoption_timeout_waits_for_reserved_unbound_interpreter(board):
+    tid = 't_reserved_alive'
+    run = board.running(tid)
+    row = board.state(tid)
+    board.event(tid, run, 'worker_lost', {
+        'reason': 'managed_worker_failed', 'claim_lock': row['claim_lock'], 'run_id': run,
+        'pid': psutil.Process().pid, 'bound': False, 'failure_category': 'worker_receipt_transport_timeout',
+    }, NOW - 90)
+    board.conn.commit()
+    board.tick()
+    assert board.state(tid)['status'] == 'running'
+    assert board.state(tid)['consecutive_failures'] == 0
