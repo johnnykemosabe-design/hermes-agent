@@ -250,6 +250,11 @@ def select_apply_target(args, branch: str, request: dict, *, git_cmd, stop) -> t
     from hermes_cli.update_channel import channel_record, read_channel_config, rides_default_channel
     from hermes_cli.update_cmd_common import _record_stop
 
+    admitted_target = getattr(args, "_maintenance_target", None)
+    if admitted_target is not None:
+        selection, facts = admitted_target
+        request.update({key: value for key, value in facts.items() if key != "home"})
+        return selection
     if getattr(args, "branch", None):
         return f"origin/{branch}", None, False, None
     root = _uc()._m().PROJECT_ROOT

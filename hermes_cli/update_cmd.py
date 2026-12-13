@@ -1543,8 +1543,10 @@ def _begin_update_receipt_and_plan(args):
     # Structured receipt: record what this run discovers/does/skips so silent failures are diagnosable.
     with _best_effort('Update receipt unavailable: %s'):
         # See #74973, #81193, #85753, #88848, #91277.
-        from hermes_cli.update_receipt import begin_update_receipt
+        from hermes_cli.update_receipt import begin_update_receipt, record_fact
         begin_update_receipt()
+        if getattr(args, "window_override", None) is not None:
+            record_fact("window_override", args.window_override)
         _record_update_initiator()
 
     # Plan phase: snapshot runtimes/supervisors/version (read-only; probe failure records

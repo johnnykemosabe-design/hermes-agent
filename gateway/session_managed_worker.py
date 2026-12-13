@@ -570,7 +570,7 @@ def _stopped_before_spawn(authority, ref, row):
     return True
 
 
-def _record_lost_attempt(authority, policy, exc, reason, scope):
+def _record_lost_attempt(authority, policy, exc, reason, scope, failure_category=None):
     """Start the board disposition (``worker_lost``) for a lost Kanban card attempt; the task, or None.
 
     A worker that dies in ``worker.adopt`` never writes ``worker_bound``/``worker_result``, so
@@ -582,8 +582,9 @@ def _record_lost_attempt(authority, policy, exc, reason, scope):
         return None
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
+    extra = {'failure_category': failure_category} if failure_category is not None else {}
     return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason,
-                                                               pid=(scope or {}).get('pid'), bound=scope is not None)))
+                                                               pid=(scope or {}).get('pid'), bound=scope is not None, **extra)))
 
 
 async def _settle_lost(authority, row, scope, recording):
@@ -719,6 +720,7 @@ async def execute_managed(authority, ref, row, policy):
     authority.adopt_agent(ref.session_id, row['generation'], worker)
     accepted = usage = None
     scope = None
+    failure_category = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
         # identity (alive, same birth, descends from the handle) before reserving for it.
@@ -732,6 +734,7 @@ async def execute_managed(authority, ref, row, policy):
                     admission_id=row['admission_id'], process=process, principal_id=row['principal_id'], hello=hello,
                     worker_subject=owner_worker_subject()))
         worker.worker = (scope['pid'], scope['birth'])
+        worker.receipt_scope = scope
         # The child reads nothing else until the exact reservation has committed.
         frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
@@ -745,7 +748,10 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+            from gateway.worker_receipts.failure import verified_category
+            failure_category = verified_category(worker, scope, frame)
+            if (frame.get('type') == 'error' and frame.get('reason') == 'managed_worker_failed'
+                    and set(frame) <= {'type', 'reason', 'failure_category', 'receipt_request'}):
                 raise AuthorityRefusal('managed_worker_failed')
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
@@ -789,7 +795,8 @@ async def execute_managed(authority, ref, row, policy):
                 return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
             _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound: a late note is dropped, never misbooked
             raise
-        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
+        await _settle_lost(authority, row, scope, _record_lost_attempt(
+            authority, policy, exc, reason, scope, failure_category))
         live = authority.sessions[ref.session_id]
         authority._publish_pending(ref)  # reads storage: before the lock (persistence.core.io_guard)
         with live.event_stream.lock:

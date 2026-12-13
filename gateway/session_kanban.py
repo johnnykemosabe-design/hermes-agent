@@ -329,7 +329,7 @@ def _record_worker_result(context, code, last_output):
                  'last_output': last_output}, run_id=context['run_id'])
 
 
-def record_worker_loss(policy, reason, *, pid=None, bound=False):
+def record_worker_loss(policy, reason, *, pid=None, bound=False, failure_category=None):
     """Append a run-scoped ``worker_lost`` event for this attempt to the card's board.
 
     Dropped when the card has moved past the run (it says nothing about the current attempt).
@@ -347,9 +347,12 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
                                (context['task_id'],)).fetchone()
             if row is None or row[0] != 'running' or row[1] != run_id:
                 return
+            from gateway.worker_receipts.failure import RECEIPT_TRANSPORT_TIMEOUT
+            category = ({'failure_category': RECEIPT_TRANSPORT_TIMEOUT}
+                        if failure_category == RECEIPT_TRANSPORT_TIMEOUT else {})
             kb._append_event(conn, context['task_id'], 'worker_lost',
                              {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
-                              'run_id': run_id, 'pid': pid, 'bound': bool(bound)},
+                              'run_id': run_id, 'pid': pid, 'bound': bool(bound), **category},
                              run_id=run_id)
     except Exception:
         import logging

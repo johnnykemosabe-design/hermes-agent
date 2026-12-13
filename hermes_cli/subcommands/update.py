@@ -43,6 +43,9 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Run without blocking on prompts: accepts the config-migration and stash-restore prompts, skips the fork-upstream prompt without adding a remote. API-key entry is skipped; run 'hermes config migrate' separately for those.",
     )
     update_parser.add_argument(
+        "--window-override", default=None, metavar="CARD_ID",
+        help="Record CARD_ID and skip only the maintenance window check; pin and kanban drain still apply.")
+    update_parser.add_argument(
         "--keep-stash", action="store_true", default=False,
         help="Do NOT re-apply local changes after the update. Uncommitted "
             "changes are still stashed so the update can proceed, but they "

@@ -31,6 +31,81 @@ For a managed source installation:
 hermes update
 ```
 
+### Maintenance admission (opt-in)
+
+The root `config.yaml` can opt source updates into a maintenance gate. With
+`updates.maintenance_window` absent or `null`, the gate is disabled, including
+pin checks and draining. An empty mapping enables these defaults:
+
+```yaml
+updates:
+  maintenance_window:
+    tz: America/Chicago
+    allow: ["20:30-04:45"]
+    deny: ["05:15-06:15"]
+    drain_ceiling_s: 2400
+    update_budget_s: 1200
+  pin_marker: /absolute/path/HERMES_RUNTIME_PIN  # optional; no default path
+```
+
+The apply entry checks **window → pin → drain** before its update lock/marker,
+pre-update snapshot, owning-install re-exec, writing fetch or gateway pause.
+The root policy applies even when invoked from a named profile. `--check` and
+read-only planning remain unaffected. Ranges are start-inclusive and end-exclusive,
+may cross midnight, and use the configured timezone's DST rules. Deny ranges win.
+The current allow range must have enough real elapsed time left for the entire
+configured drain ceiling plus update budget.
+
+When configured and present, the pin marker's first whitespace-separated token
+must exactly equal the requested target SHA. Empty/unreadable markers refuse;
+an absent marker skips pin validation. Immutable release selections are resolved
+read-only and reused by apply. **A mutable branch delivery (including an explicit
+`--branch`) cannot currently be certified before the writing fetch and is refused
+when a pin marker is present**, rather than guessing from stale local refs or
+changing branch/fork update semantics. Owning-install redirection with a present
+pin also refuses before re-exec if its target cannot be certified locally.
+
+After admission, the gate uses the existing `hermes pause` mechanism with reason
+`update window drain`, then reads running tasks across the dispatcher's live
+boards without migrations or creating missing databases. It polls every 30 seconds
+(up to the remaining ceiling) and proceeds only at zero running tasks. It resumes
+its own pause on success, refusal, and exception exits. During the drain, SIGTERM
+and SIGHUP first lift the guard's byte-identical sentinel, then terminate with the
+original signal (not an exception inside a git operation). SIGINT during the drain
+resumes the pause and defers with exit 75. Once admitted, the updater's existing
+SIGHUP-ignore protection remains in force; SIGTERM still cleans up its own pause.
+Previous signal handlers are restored when the guard exits.
+
+Owned pause creation writes a same-directory temporary file, then publishes the
+complete sentinel without replacing an existing one. A failed or partial write
+(for example, a full disk) defers with `cannot pause dispatch`, removes the
+temporary file, and leaves no owned ESTOP behind. Operator `hermes pause` and
+empty/garbled operator sentinels retain their existing fail-safe behavior.
+If a signal or interrupt arrives after publication but before byte capture,
+cleanup recognizes only this run's exact owner token and `update window drain`
+reason. The TERM/HUP mask is per-thread, not a process-wide delivery barrier.
+Regression coverage includes failed/partial writes, a successful guarded retry,
+and real CLI TERM/INT during slow writing and publication with a logging thread.
+
+The guard stamps its pause with an internal owner token (PID and process start
+time). A later guarded run may reclaim that token only when the owner is proven
+dead, including PID reuse after SIGKILL or a host restart. Unknown/unreadable
+owner state fails safe. An operator pause (including one with the same reason but
+no guard token), a different reason, or a live guard owner's pause is neither
+overwritten nor lifted. A later separately engaged pause is preserved byte-for-byte.
+SIGKILL and power loss cannot run cleanup; recovery waits for a later guarded run
+that reaches the drain, or an explicit operator `hermes resume`.
+
+A refusal prints one line, exits **75 (EX_TEMPFAIL)**, and records an update receipt
+with `outcome: deferred` and `deferred_reason: window | pin | drain_ceiling`.
+`hermes update --window-override CARD_ID` skips only the window decision and records
+`window_override` in the receipt; it never bypasses pin validation or draining.
+The source-built Desktop uses the same entry; a refused handoff reports the guard
+message and reopens the old bundle without swapping it. No Desktop configuration
+change is required. Remove the maintenance block to disable the gate.
+
+### Source channels
+
 A source checkout of the official repository tracks the **stable** channel: the
 latest published `vX.Y.Z` GitHub release (never a draft, prerelease or canary tag),
 checked out at its exact commit. `hermes update` and the Desktop update button move

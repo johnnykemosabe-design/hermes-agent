@@ -18,6 +18,8 @@ import sys
 import threading
 import time
 from hermes_dir_acl import make_user_dir
+from agent.memory_provider import spawn_context_thread
+from agent.runtime_session.deadline import bounded_call, bounded_lock, bounded_send, receipt_deadline, remaining
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +93,7 @@ class WorkerReceiptTimeout(TimeoutError):
     Typically the owner's event loop stalled (memory pressure). Journal entries are idempotent per
     (execution, sequence, digest), so ``RuntimeSessionStore`` resends the same entry on a new connection.
     """
+    receipt_request: dict | None = None
 
 
 def _caller_summary(limit=8):
@@ -149,7 +152,7 @@ class _OwnerLink:
 
     def send(self, request_id, message):
         self.awaiting = request_id
-        self.ws.send(message)
+        bounded_send(self.ws.send, message, WorkerReceiptTimeout)
 
     def receive(self, timeout):
         try:
@@ -186,30 +189,35 @@ class WorkerRPC:
         from websockets.sync.client import connect
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
-        discovery = discover_gateway_endpoint(self.home, timeout=5)
+        discovery = discover_gateway_endpoint(self.home, timeout=remaining(5))
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
             raise WorkerOwnerUnavailable('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
-        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
+        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=remaining(5))
         if descriptor.get('pid') == os.getpid():
             raise WorkerPersistenceError('synchronous_self_rpc')
-        ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption')
+        ticket = bounded_call(lambda: _session_ticket(self.home, endpoint, purpose='worker-adoption'), WorkerReceiptTimeout)
         url, protocols = gateway_ws_target(endpoint, ticket)
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
+        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=remaining(5), close_timeout=1,
                                        max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
 
     def _drop(self):
         link, self.link = self.link, None
         if link is not None:
-            with contextlib.suppress(OSError):  # a broken socket is already gone
-                link.ws.close()
+            def close():
+                with contextlib.suppress(OSError):  # a broken socket is already gone
+                    link.ws.close()
+            if receipt_deadline.get() is None:
+                close()
+            else:
+                spawn_context_thread(close, name='worker-rpc-close').start()
 
     def close(self):
         with self.lock:
@@ -225,7 +233,9 @@ class WorkerRPC:
                            method, threading.current_thread().name, _caller_summary())
             raise WorkerRPCRefused('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
-        with self.lock:
+        with bounded_lock(self.lock, WorkerReceiptTimeout):
+            if remaining(_worker_rpc_patience_s()) <= 0:
+                raise WorkerReceiptTimeout('worker_receipt_timeout')
             self.request_id += 1
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
@@ -234,13 +244,21 @@ class WorkerRPC:
                 try:
                     link.send(request_id, message)
                 except ConnectionClosed:
-                    # websockets raises this from send only before a complete frame is written (closed
-                    # on entry, or the socket write failed): the owner closed the link after the idle
-                    # check and never saw this request, so redial and send it once more.
+                    # Preserve the baseline's pre-send closed-link redial. This is not
+                    # an unknown-outcome receipt resend; the exact ACK wait never retries.
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(_worker_rpc_patience_s())
+                try:
+                    if remaining(_worker_rpc_patience_s()) <= 0:
+                        raise WorkerReceiptTimeout('worker_receipt_timeout')
+                    response = link.receive(remaining(_worker_rpc_patience_s()))
+                    if remaining(_worker_rpc_patience_s()) <= 0:
+                        raise WorkerReceiptTimeout('worker_receipt_timeout')
+                except WorkerReceiptTimeout as exc:
+                    # Only a sent request awaiting its exact receipt can be classified.
+                    exc.receipt_request = {'method': method, 'sequence': params.get('sequence')}
+                    raise
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend here; the next call
                 # redials. Only the store resends, and only a journal entry (an exact-retry receipt).
@@ -282,6 +300,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.lock = threading.RLock()
         self.failure = None
         self._failure_retryable = False
+        self._failure_exception = None
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -369,6 +388,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         """Remember why writes stopped and whether a later call may re-probe (exc or its message)."""
         self.failure = str(exc)
         self._failure_retryable = isinstance(exc, WorkerRPCRefused)
+        self._failure_exception = exc if isinstance(exc, BaseException) else None
 
     def _raise_if_failed(self):
         """Stop every later write on a failure, except one the store can re-derive (see class doc).
@@ -383,7 +403,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if not self.failure:
             return
         if not self._failure_retryable:
-            raise WorkerPersistenceError(self.failure)
+            raise WorkerPersistenceError(self.failure) from self._failure_exception
         self.retry_pending()
 
     def _apply(self, operation, payload):
@@ -421,6 +441,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 raise
             self.failure = None
             self._failure_retryable = False
+            self._failure_exception = None
             return results
 
     def _send_entry(self, entry):
@@ -445,6 +466,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 return self.rpc('worker.persist', **self.scope, **entry)
             except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
+                # A renewal's authority is a hard deadline, unlike the ordinary
+                # transcript recovery forecast. Never replay it beyond that lease.
+                if receipt_deadline.get() is not None:
+                    raise
                 if isinstance(exc, WorkerReceiptTimeout):
                     slowest = max(slowest or 0.0, time.monotonic() - attempt)
                 elif slowest is None or not self._owner_unreachable(exc):
@@ -475,6 +500,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.journal = candidate
             self.failure = None
             self._failure_retryable = False
+            self._failure_exception = None
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
@@ -512,7 +538,16 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)
-        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+        # The caller passes remaining lease authority, not SQLite's shorter write patience.
+        budget = _worker_rpc_patience_s() if patience_s is None else min(_worker_rpc_patience_s(), patience_s)
+        token = receipt_deadline.set(time.monotonic() + max(0.0, budget))
+        try:
+            with bounded_lock(self.lock, WorkerReceiptTimeout):
+                if remaining(budget) <= 0:
+                    raise WorkerReceiptTimeout('worker_receipt_timeout')
+                return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+        finally:
+            receipt_deadline.reset(token)
 
     def release_session_turn_lease(self, session_id, holder):
         # DurableTurnLease retains its admission target across physical rotation.
