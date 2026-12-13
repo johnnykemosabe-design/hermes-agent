@@ -300,6 +300,29 @@ async def test_failed_stop_reclaims_foreground_process_group_before_bootstrap_ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('selected_code, shutdown_started', [(0, False), (1, True), (75, True), (None, True)])
+async def test_failed_stop_preserves_selected_nonzero_exit(monkeypatch, selected_code, shutdown_started):
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    runner, _ = make_restart_runner()
+    runner._exit_with_failure = False
+
+    async def failed_teardown(self):
+        # Upstream owns the exit verdict after setting the ordinary shutdown event.
+        self._exit_code = selected_code
+        if shutdown_started:
+            self._shutdown_event.set()
+        raise RuntimeError('synthetic teardown failure')
+
+    monkeypatch.setattr(GatewayRunner, '_stop_impl', failed_teardown)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='synthetic teardown failure'):
+            await runner.stop()
+        assert runner._exit_code == (selected_code if shutdown_started else 1)
+        assert runner._exit_with_failure is (not shutdown_started)
+
+
+@pytest.mark.asyncio
 async def test_repeated_drain_preserves_failed_verdict(monkeypatch):
     from gateway import session_hosted_service
     from tests.gateway.restart_test_helpers import make_restart_runner

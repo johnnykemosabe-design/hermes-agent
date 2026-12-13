@@ -762,9 +762,12 @@ async def _observe_gateway_stop(runner):
             descriptor.update(state='failed', capabilities=[], shutdown_error=reason)
         runner._running = False
         runner._draining = True  # never reopen ingress after partial teardown
-        runner._exit_code = 1
-        runner._exit_with_failure = True
-        runner._exit_reason = reason
+        # Once shutdown was signalled, upstream's tail owns the exit verdict
+        # (including service-restart 75). Only an unfinished stop needs a new one.
+        if not runner._shutdown_event.is_set():
+            runner._exit_code = 1
+            runner._exit_with_failure = True
+            runner._exit_reason = reason
         logger.error('%s', reason, exc_info=True)
         try:
             from gateway.status import flush_runtime_status_async
