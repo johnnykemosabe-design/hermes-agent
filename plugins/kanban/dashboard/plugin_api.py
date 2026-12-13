@@ -862,6 +862,8 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     refusal cannot leave a partial change on this card.
     """
     try:
+        if payload.assignee is not None:
+            kanban_db._canonical_assignee(payload.assignee or None)
         if payload.clear_model_override or payload.model_override is not None:
             kanban_db._validate_model_override(
                 None if payload.clear_model_override else payload.model_override,

@@ -47,6 +47,22 @@ def test_bulk_non_custody_refusal_is_per_card_without_partial_priority(client):
         assert (changed.assignee, changed.priority) == ("checker", 7)
 
 
+def test_bulk_whitespace_assignee_refuses_before_completion(client):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="pending", assignee="maker")
+        before_events = len(kb.list_events(conn, tid))
+    r = client.post("/api/plugins/kanban/tasks/bulk", json={
+        "ids": [tid], "status": "done", "summary": "x", "assignee": "   "})
+    assert r.status_code == 200, r.text
+    entry = r.json()["results"][0]
+    assert entry["ok"] is False
+    assert "profile name cannot be empty" in entry["error"]
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.status == "ready"
+        assert len(kb.list_events(conn, tid)) == before_events
+
+
 def test_bulk_invalid_override_does_not_commit_other_fields(client):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="pending", assignee="maker", priority=3)

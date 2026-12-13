@@ -3106,12 +3106,9 @@ def block_task(
     operator_hold: bool = False,
 ) -> bool:
     """``running``/``ready``/``scheduled`` -> ``blocked`` (or ``todo`` / ``triage``, see
-    :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
-    re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
-    promote it into a context-free respawn. Only blocks ending a live worker
-    run count toward the loop breaker, including ``transient``. An operator
-    hold or a block without a live run stays sticky without incrementing the
-    counter. True on any transition.
+    :func:`_route_block`). ``dependency`` without an open parent becomes sticky
+    ``needs_input``. Only blocks ending a live worker run count toward the loop
+    breaker (including ``transient``); other blocks are holds. True on transition.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3201,27 +3198,20 @@ def _route_block(
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
-    ``dependency`` never enters the human ``blocked`` bucket: it waits in
-    ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
-    as something to "unblock". Callers that pass ``dependency`` with no
-    incomplete parent are re-kinded to ``needs_input`` before this runs
-    (see :func:`block_task`). Only a block ending a live worker run counts
-    toward the unblock-loop breaker; holds without a worker run preserve
-    same-kind memory or reset a changed kind to zero. At
-    ``BLOCK_RECURRENCE_LIMIT`` counted blocks route to ``triage``.
+    ``dependency`` waits in ``todo`` for ``recompute_ready``; without open
+    parents it was re-kinded to ``needs_input`` by :func:`block_task`.
+    Counted blocks can reach ``triage`` at ``BLOCK_RECURRENCE_LIMIT``;
+    holds retain same-kind memory or reset a changed kind to zero.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
-    if not counted:
-        recurrences = prev_recurrences if prev_kind == kind else 0
-        set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-        payload = {"reason": reason, "kind": kind, "recurrences": recurrences,
-                   "source_status": source_status, "loop_counted": False}
-        return "blocked", "blocked", set_sql, (kind, recurrences), payload
-    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+    recurrences = (prev_recurrences if prev_kind == kind else 0) + int(counted)
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    if not counted:
+        payload["loop_counted"] = False
+        return "blocked", "blocked", set_sql, (kind, recurrences), payload
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
