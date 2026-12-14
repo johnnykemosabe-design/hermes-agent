@@ -164,6 +164,11 @@ def test_http_401_cannot_record_usage_on_a_borrowed_provider(tmp_path, monkeypat
                         lambda agent, kwargs, **kw: client('primary.invalid' if agent.provider == 'openai' else 'fallback.invalid'))
     monkeypatch.setattr('agent.title_generator._auto_title_enabled', lambda: False)
     monkeypatch.setattr('agent.retry_utils.jittered_backoff', lambda *a, **kw: 0.0)
+    from gateway import session_kanban
+    from dataclasses import asdict
+    from hermes_cli.turn_exit import turn_exit_code
+
+    monkeypatch.setattr(session_kanban, '_record_worker_result', lambda *args: None)
     with SessionDB(db_path=tmp_path / 'usage.db') as db:
         agent = AIAgent(model=policy.model, provider='openai', api_key='synthetic',
                         base_url='https://primary.invalid/v1', api_mode='chat_completions',
@@ -173,14 +178,17 @@ def test_http_401_cannot_record_usage_on_a_borrowed_provider(tmp_path, monkeypat
         agent.client = primary
         agent._disable_streaming = True
         try:
-            result = agent.run_conversation('Test the route, no tools.')
+            frame = {'text': 'Test the route, no tools.', 'policy': asdict(policy)}
+            result = session_kanban._run_worker_turns(agent, frame, [])
             db.flush_token_counts()
             usage = [tuple(row) for row in db._conn.execute(
                 "SELECT model, billing_provider FROM session_model_usage WHERE session_id='pin-401' AND task=''"
             ).fetchall()]
             if pinned:
-                assert not result.get('completed')
-                assert '401' in str(result) and 'pinned-model' in str(result)
+                assert turn_exit_code(result, kanban_worker=True) != 0
+                assert '401' in result['error']
+                assert 'kanban card pinned route openai/pinned-model' in result['error']
+                assert 'kanban card pinned route openai/pinned-model' in result['final_response']
                 assert calls and set(calls) == {'primary.invalid'}
                 assert usage == []
             else:

@@ -292,6 +292,13 @@ def _run_worker_turns(agent, frame, history):
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
+        if code and isinstance(result, dict) and frame['policy'].get('source') == 'kanban':
+            from gateway.session_policy import restore_policy
+            policy = restore_policy(frame['policy'])
+            if card_route_pinned(policy):
+                label = f'kanban card pinned route {policy.provider}/{policy.model}'
+                result = {**result, 'error': f"{label}: {result.get('error') or 'turn failed'}",
+                          'final_response': f"{label} failed (inherited fallback disabled).\n{result.get('final_response') or ''}"}
         last_output = str(result.get('final_response') or '')[-500:] if isinstance(result, dict) else ''
         return result
     except Exception as exc:
