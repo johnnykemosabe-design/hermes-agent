@@ -140,6 +140,9 @@ def test_spawn_resolves_claimed_task_policy(
     profile = kanban_home / "profiles" / "elias"
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text("{}\n")  # identity marker: a bare dir is not a live profile
+    # This test exercises claimed-policy propagation, not missing-route refusal.
+    # An opaque pool row qualifies the explicit OpenRouter override without auth.
+    (profile / "auth.json").write_text(json.dumps({"credential_pool": {"openrouter": [{"id": "fixture"}]}}))
     workspace = tmp_path / "ws"
     workspace.mkdir()
     tid = kb.create_task(conn, title="t", assignee="elias",

@@ -70,6 +70,19 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def card_route_pinned(policy):
+    """Only dispatcher-frozen task overrides pin a card, not the profile's default model."""
+    if policy is None or policy.source != 'kanban':
+        return False
+    request = json.loads(policy.request_json)
+    return bool(request.get('model') or request.get('provider'))
+
+
+def card_fallback_chain(policy, inherited):
+    from hermes_cli.fallback_config import scoped_fallback_chain
+    return scoped_fallback_chain(inherited, None, pinned=card_route_pinned(policy), owner='kanban card')
+
+
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
