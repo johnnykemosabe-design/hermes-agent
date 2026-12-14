@@ -140,8 +140,15 @@ def test_symlink_retarget_is_also_a_board_replacement(tmp_path):
 
 
 @pytest.mark.parametrize("entry", ["connect", "init_db"])
-def test_fresh_board_native_writes_and_readonly_wal_open_work(tmp_path, entry):
+def test_fresh_board_native_writes_and_readonly_wal_open_work(tmp_path, entry, monkeypatch):
     path = tmp_path / "fresh.db"
+    # A failed first open must not strand an empty file that this guard then
+    # correctly refuses as non-native when the real config backend recovers.
+    with monkeypatch.context() as backend:
+        backend.setenv("HERMES_CONFIG_BACKEND", "unavailable_for_test")
+        with pytest.raises(SystemExit):
+            getattr(kbc, entry)(path)
+        assert not path.exists()
     result = getattr(kbc, entry)(path)
     if isinstance(result, sqlite3.Connection):
         result.close()

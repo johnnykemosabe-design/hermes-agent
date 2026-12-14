@@ -788,6 +788,11 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     fresh DB, and concurrent gateway startup threads must not race before
     ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
     _assert_board_identity(path)
+    if not path.exists():
+        # Resolve fallible config before SQLite creates the first file. A failed
+        # bootstrap must not leave a non-native stub that G1 rightly refuses.
+        from sqlite_support import resolve_journal_mode
+        resolve_journal_mode()
     conn = _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
