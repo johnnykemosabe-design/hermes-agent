@@ -115,7 +115,7 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
 
 
 def test_dependency_block_with_terminal_parents_parks_then_escalates(
-    kanban_home: Path, capsys: pytest.CaptureFixture[str],
+    kanban_home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``dependency`` block whose parents are all terminal can never be
     satisfied by ``recompute_ready``: it must park in ``blocked`` as
@@ -130,8 +130,14 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
         child = _running_task(conn, title="child-of-done", parents=(parent,))
 
         # `hermes kanban block <child> --kind dependency waiting on upstream`
+        # This invocation is the child's worker, not an operator hold.
+        monkeypatch.setenv("HERMES_KANBAN_TASK", child)
+        run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (child,)).fetchone()[0]
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
         args = argparse.Namespace(task_id=child, ids=None, reason=["waiting", "on", "upstream"], kind="dependency")
         assert kanban_cli._cmd_block(args) == 0
+        monkeypatch.delenv("HERMES_KANBAN_TASK")
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID")
         assert "needs_input" in capsys.readouterr().out
         parked = kb.get_task(conn, child)
         assert (parked.status, parked.block_kind, parked.block_recurrences) == ("blocked", "needs_input", 1)
