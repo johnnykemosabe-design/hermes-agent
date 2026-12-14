@@ -1470,7 +1470,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         if guarded_path is not None:
             count = _native_task_count(conn)
             conn.execute(
-                "UPDATE kanban_board_guard SET card_count=?, revision=revision+1 WHERE id=1", (count,)
+                "UPDATE kanban_board_guard SET card_count=?, revision=revision+1 "
+                "WHERE id=1 AND card_count<>?", (count, count),
             )
             committed_receipt = _population_receipt(conn)
     except Exception:
