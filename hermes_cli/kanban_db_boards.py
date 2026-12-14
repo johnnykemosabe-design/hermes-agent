@@ -15,6 +15,8 @@ from typing import Any
 from typing import Optional
 from pathlib import Path
 
+from hermes_cli.kanban_db_connect import _forget_board_for_explicit_creation
+
 
 def _dir_holds_board(d: Path) -> bool:
     # ``board.json`` is the identity marker: archive/hard-delete both leave the
@@ -114,6 +116,10 @@ def create_board(
         normed, name=name, description=description, icon=icon, color=color,
         default_workdir=default_workdir, project_id=project_id, archived=False,
     )
+    # Explicit named-board creation is the existing lifecycle reset boundary;
+    # ordinary reconnect/init must retain the vanished board's identity pin.
+    if normed != _kb.DEFAULT_BOARD:
+        _forget_board_for_explicit_creation(_kb.kanban_db_path(board=normed))
     # Touch the DB so list_boards() sees it immediately.
     _kb.init_db(board=normed)
     return meta
