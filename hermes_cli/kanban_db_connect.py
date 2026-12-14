@@ -31,9 +31,12 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
-# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
-# backup restored at the same path is a different file (or schema) and must be migrated again.
+# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the accepted board.
+# Invalidation of the migration cache must NEVER discard the board identity.
 _INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
+_BOARD_CARD_COUNTS: dict[str, int] = {}
+_BOARD_RECEIPT_VERSIONS: dict[str, int] = {}
+_BOARD_PATH_IDENTITIES: dict[str, tuple[int, int]] = {}
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
@@ -633,6 +636,131 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _forget_board_for_explicit_creation(path: Path) -> None:
+    """Only an explicit named-board create may release a missing board's pin.
+
+    ``connect``/``init_db`` never call this. Existing files, including foreign
+    replacements, can never be adopted by the board-creation shortcut.
+    """
+    with _INIT_LOCK:
+        if path.exists():
+            return
+        resolved = str(path.resolve())
+        _INITIALIZED_PATHS.discard(resolved)
+        _INITIALIZED_FILES.pop(resolved, None)
+        _BOARD_CARD_COUNTS.pop(resolved, None)
+        _BOARD_RECEIPT_VERSIONS.pop(resolved, None)
+        _BOARD_PATH_IDENTITIES.pop(str(path.absolute()), None)
+
+
+class KanbanBoardChangedError(RuntimeError):
+    """A previously accepted board can no longer be trusted; no automatic adoption."""
+
+
+def _assert_board_identity(path: Path) -> None:
+    """Check before opening SQLite: even enabling WAL can mutate a replacement."""
+    initialized = _INITIALIZED_FILES.get(str(path.resolve()))
+    accepted = _BOARD_PATH_IDENTITIES.get(str(path.absolute()))
+    if accepted is None and initialized is not None:
+        accepted = initialized[:2]
+    if accepted is None:
+        return
+    try:
+        st = path.stat()
+    except FileNotFoundError as exc:
+        raise KanbanBoardChangedError(
+            f"Refusing Kanban writes: accepted board {path} disappeared; operator recovery required"
+        ) from exc
+    if (st.st_dev, st.st_ino) != accepted[:2]:
+        raise KanbanBoardChangedError(
+            f"Refusing Kanban writes: board {path} identity changed; operator recovery required"
+        )
+
+
+def _native_task_count(conn: sqlite3.Connection) -> int:
+    """Minimum native v1 contract; additive legacy migrations remain supported."""
+    cols = {row[1]: row for row in conn.execute("PRAGMA table_info(tasks)")}
+    expected = {"id": "TEXT", "title": "TEXT", "status": "TEXT", "created_at": "INTEGER"}
+    if (not _schema_is_present(conn) or not expected.keys() <= cols.keys()
+            or cols["id"][5] != 1
+            or any((cols[name][2] or "").upper() != kind for name, kind in expected.items())):
+        raise KanbanBoardChangedError(
+            "Refusing Kanban writes: file lacks the native tasks schema; operator recovery required"
+        )
+    return conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+
+def _population_receipt(conn: sqlite3.Connection) -> Optional[tuple[int, int]]:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_board_guard'"
+    ).fetchone() is None:
+        return None  # A native legacy board has no receipt until its first migration.
+    row = conn.execute("SELECT card_count, revision FROM kanban_board_guard WHERE id=1").fetchone()
+    if row is None or any(not isinstance(value, int) or value < 0 for value in row):
+        raise KanbanBoardChangedError("Refusing Kanban writes: invalid board population receipt")
+    return row[0], row[1]
+
+
+def _check_board_population(path: Path, conn: sqlite3.Connection) -> None:
+    resolved = str(path.resolve())
+    count = _native_task_count(conn)
+    receipt = _population_receipt(conn)
+    if receipt is None and resolved in _INITIALIZED_FILES:
+        raise KanbanBoardChangedError("Refusing Kanban writes: accepted board lost its population receipt")
+    expected, revision = receipt if receipt is not None else (count, 0)
+    previous = _BOARD_CARD_COUNTS.get(resolved, count)
+    previous_revision = _BOARD_RECEIPT_VERSIONS.get(resolved, revision)
+    # Only a NEW receipt committed with a native transaction accounts for a
+    # decrease observed by another process. An old zero receipt cannot bless a wipe.
+    accounted = revision > previous_revision and expected == count
+    if count < expected or (count < previous and not accounted):
+        raise KanbanBoardChangedError(
+            f"Refusing Kanban writes: board {path} card count collapsed "
+            f"from {max(previous, expected)} to {count}; operator recovery required"
+        )
+    _BOARD_CARD_COUNTS[resolved] = count
+    _BOARD_RECEIPT_VERSIONS[resolved] = revision
+
+
+def _initialize_population_receipt(conn: sqlite3.Connection) -> None:
+    count = _native_task_count(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS kanban_board_guard "
+        "(id INTEGER PRIMARY KEY CHECK(id=1), card_count INTEGER NOT NULL CHECK(card_count>=0), "
+        "revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))"
+    )
+    conn.execute("INSERT OR IGNORE INTO kanban_board_guard(id,card_count) VALUES(1,?)", (count,))
+
+
+def _preflight_board(path: Path) -> None:
+    """Read-only qualification BEFORE WAL, recovery, SCHEMA_SQL or migrations."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with _INIT_LOCK:
+        _assert_board_identity(path)
+        if not path.exists():
+            return  # Only a never-opened, absent path is a brand-new board.
+        before = path.stat()
+        try:
+            with contextlib.closing(connect_tracked(
+                path.resolve().as_uri() + "?mode=ro", uri=True,
+                timeout=_resolve_busy_timeout_ms() / 1000.0,
+            )) as conn:
+                conn.execute("BEGIN")
+                _check_board_population(path, conn)
+            _BOARD_PATH_IDENTITIES.setdefault(str(path.absolute()), (before.st_dev, before.st_ino))
+            _assert_board_identity(path)
+        except sqlite3.DatabaseError as exc:
+            if _is_busy_error(exc):
+                raise  # Contention says nothing about board identity/schema.
+            if str(path.resolve()) in _INITIALIZED_FILES:
+                raise KanbanBoardChangedError(
+                    f"Refusing Kanban writes: accepted board {path} is unreadable; operator recovery required"
+                ) from exc
+            # Preserve the existing first-open corruption quarantine/repair path.
+            # A structurally readable foreign/empty DB is refused above, not here.
+
+
 def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, int, int]]:
     """Which file, at which schema, ``conn`` has open. ``None`` when unreadable."""
     try:
@@ -644,9 +772,11 @@ def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, 
 
 
 def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
-    """Whether ``conn`` sees the same file, at the same schema, this process initialized.
-    A swapped file (backup restore, external re-create) gets a new inode; one rewritten in
-    place or migrated by another process gets a new schema cookie."""
+    """Whether the pinned board still has the schema version initialized here.
+
+    Identity/schema loss is refused by preflight. A native in-place upgrade may
+    change the schema cookie and require another additive migration pass.
+    """
     identity = _INITIALIZED_FILES.get(resolved)
     return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
 
@@ -657,11 +787,15 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     WAL setup can take an exclusive lock while SQLite creates sidecars for a
     fresh DB, and concurrent gateway startup threads must not race before
     ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
+    _assert_board_identity(path)
     conn = _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         with _INIT_LOCK:
+            _assert_board_identity(path)
+            opened = path.stat()
+            _BOARD_PATH_IDENTITIES.setdefault(str(path.absolute()), (opened.st_dev, opened.st_ino))
             # WAL doesn't work on network filesystems; the helper falls back to
             # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
             from sqlite_support import apply_wal_with_fallback
@@ -679,6 +813,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
             conn.execute("PRAGMA secure_delete=ON")
             # Surface corrupt cells as read errors instead of silent wrong data.
             conn.execute("PRAGMA cell_size_check=ON")
+            _assert_board_identity(path)
             out = under_lock(conn)
     except Exception:
         conn.close()
@@ -735,10 +870,12 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
 
 
 def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
-    """Open (and initialize if needed) the kanban DB. WAL is (re)enabled on
-    every connection so a re-created file stays robust; the first connection
-    per path auto-runs :func:`init_db`, later ones skip via
-    ``_INITIALIZED_PATHS``. Path: explicit ``db_path``, else ``board``, else
+    """Open the pinned board, initializing only a genuinely new absent file.
+
+    Reconnect and explicit re-init refuse identity changes, non-native schema
+    and unexplained card loss before configuring WAL or running migrations.
+    Native in-place additive migrations still use ``_INITIALIZED_PATHS``.
+    Path: explicit ``db_path``, else ``board``, else
     :func:`kanban_db_path` (``HERMES_KANBAN_DB`` -> ``HERMES_KANBAN_BOARD`` ->
     ``<root>/kanban/current`` -> ``default``)."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
@@ -754,6 +891,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             raise PermissionError("Kanban descendants require an initialized board; ask its owner to initialize it")
         return conn
     _refuse_dead_board_resurrection(path, board)
+    _preflight_board(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, skip the
@@ -765,23 +903,16 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     if resolved in _INITIALIZED_PATHS:
         conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
         if same_file:
+            _BOARD_PATH_IDENTITIES[str(path.absolute())] = _INITIALIZED_FILES[resolved][:2]
             return conn
-        # Cache says "initialized", but the file is not the one this process initialized: it was
-        # deleted, replaced (a backup restore) or migrated externally. Left alone, queries fail with
-        # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
-        # for the rest of the process's life. Drop the stale entry and re-init.
+        # The read-only preflight already refused replacement/schema loss.
+        # Only an in-place native schema upgrade may invalidate migration state.
         conn.close()
         with _INIT_LOCK:
-            # Drop the stale cache entry and fall through to the full init path, which re-runs the header
-            # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
-        _kb._log.warning(
-            "kanban DB %s changed after this process initialized it "
-            "(deleted, replaced or migrated externally); re-initializing.",
-            path,
-        )
 
     with _cross_process_init_lock(path):
+        _preflight_board(path)
         # Read-only file/sidecar preflight first, so a stray read-only kanban.db
         # fails actionably instead of "attempt to write a readonly database".
         # See #12508.
@@ -799,9 +930,12 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             if resolved not in _INITIALIZED_PATHS:
                 conn.executescript(_kb.SCHEMA_SQL)
                 _migrate_add_optional_columns(conn)
+                _initialize_population_receipt(conn)
                 identity = _file_identity(path, conn)
                 if identity is not None:
                     _INITIALIZED_FILES[resolved] = identity
+                    _BOARD_PATH_IDENTITIES[str(path.absolute())] = identity[:2]
+                _check_board_population(path, conn)
                 _INITIALIZED_PATHS.add(resolved)
 
         conn, _ = _open_configured(path, _init_if_needed)
@@ -832,6 +966,7 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     (tests writing legacy event kinds, external upgrades) use it to force it."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
     _refuse_dead_board_resurrection(path, board)
+    _preflight_board(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
     with _INIT_LOCK:
@@ -1299,7 +1434,11 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     (``complete_task`` & co.) must never run under an open outer transaction,
     since those side effects would fire while the outer txn can still roll back.
     """
-    _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
+    file = _main_db_file(conn)
+    _kb._assert_not_delegated_child_mutation(file)
+    guarded_path = Path(file) if file and str(Path(file).resolve()) in _INITIALIZED_FILES else None
+    if guarded_path is not None:
+        _assert_board_identity(guarded_path)
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
             raise RuntimeError(
@@ -1323,7 +1462,17 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
+        if guarded_path is not None:
+            _assert_board_identity(guarded_path)
+            _check_board_population(guarded_path, conn)
         yield conn
+        committed_receipt = None
+        if guarded_path is not None:
+            count = _native_task_count(conn)
+            conn.execute(
+                "UPDATE kanban_board_guard SET card_count=?, revision=revision+1 WHERE id=1", (count,)
+            )
+            committed_receipt = _population_receipt(conn)
     except Exception:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
@@ -1339,6 +1488,10 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
             raise
+        if guarded_path is not None and committed_receipt is not None:
+            _assert_board_identity(guarded_path)
+            resolved = str(guarded_path.resolve())
+            _BOARD_CARD_COUNTS[resolved], _BOARD_RECEIPT_VERSIONS[resolved] = committed_receipt
         # Post-commit torn-extend check — raise now rather than silently corrupt.
         _check_file_length_invariant(conn)
 
