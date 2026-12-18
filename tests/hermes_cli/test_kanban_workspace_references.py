@@ -3,6 +3,7 @@
 Regression for frozen-source deletion on task completion: the parent/child
 cleanup hook must respect references in unrelated open cards too.
 """
+import argparse
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_ops
 
 
 @pytest.fixture
@@ -86,6 +88,31 @@ def test_other_board_open_comment_keeps_workspace(board):
     with kbc.connect_closing(board="another") as other:
         reader = kb.create_task(other, title="reader in another board")
         kb.add_comment(other, reader, author="ops", body=f"Pinned {ws}/frozen.txt")
+    with kbc.connect_closing() as conn:
+        assert kb.complete_task(conn, source, summary="source done")
+    assert (ws / "frozen.txt").read_text(encoding="utf-8") == "pinned source"
+
+
+def test_gc_preserves_archived_source_cited_by_open_comment(board):
+    with kbc.connect_closing() as conn:
+        source, ws = _scratch(conn, "finished source")
+        reader = kb.create_task(conn, title="unrelated reader")
+        kb.add_comment(conn, reader, author="ops", body=f"Pinned: {ws}/frozen.txt")
+        assert kb.complete_task(conn, source, summary="source done")
+        assert kb.archive_task(conn, source)
+    args = argparse.Namespace(event_retention_days=0, log_retention_days=0)
+    assert kanban_ops._cmd_gc(args) == 0
+    assert (ws / "frozen.txt").read_text(encoding="utf-8") == "pinned source"
+
+
+def test_unreadable_reference_index_on_sibling_board_fails_closed(board):
+    kb.create_board("another")
+    with kbc.connect_closing() as conn:
+        source, ws = _scratch(conn, "finished source")
+    with kbc.connect_closing(board="another") as other, kb.write_txn(other):
+        # An unreadable reference relation must not turn an unknown pin set
+        # into a license to delete. This is only an isolated synthetic board.
+        other.execute("DROP TABLE task_comments")
     with kbc.connect_closing() as conn:
         assert kb.complete_task(conn, source, summary="source done")
     assert (ws / "frozen.txt").read_text(encoding="utf-8") == "pinned source"

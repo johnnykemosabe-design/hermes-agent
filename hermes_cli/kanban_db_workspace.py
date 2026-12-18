@@ -98,6 +98,13 @@ _ANY_LIVE_PATHS_SQL = (
     "WHERE workspace_path IS NOT NULL "
     f"AND status NOT IN {_TERMINAL_STATUSES_SQL}"
 )
+_LIVE_REFERENCE_SQL = (
+    "SELECT 1 FROM tasks t "
+    f"WHERE t.status NOT IN {_TERMINAL_STATUSES_SQL} "
+    "AND (instr(t.body, ?) > 0 OR EXISTS ("
+    "SELECT 1 FROM task_comments c WHERE c.task_id = t.id AND instr(c.body, ?) > 0"
+    ")) LIMIT 1"
+)
 
 
 def _conn_uses_path(
@@ -118,6 +125,14 @@ def _conn_uses_path(
         if other_key == key:
             return True
     return False
+
+
+def _conn_references_path(conn: sqlite3.Connection, paths: tuple[str, ...]) -> bool:
+    """An open card on this board names a workspace in its body or comments."""
+    return any(
+        conn.execute(_LIVE_REFERENCE_SQL, (path, path)).fetchone() is not None
+        for path in paths
+    )
 
 
 def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
@@ -153,12 +168,18 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
     return found
 
 
-def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
+def _other_board_uses_path(
+    db_file: Path, task_id: str, key: str, paths: tuple[str, ...]
+) -> Optional[str]:
     uri = db_file.as_uri() + "?mode=ro"
     other = sqlite3.connect(uri, uri=True, timeout=1.0)
     try:
         other.row_factory = sqlite3.Row
-        return _conn_uses_path(other, task_id, key, exclude_task_id=False)
+        if _conn_uses_path(other, task_id, key, exclude_task_id=False):
+            return "shared"
+        if _conn_references_path(other, paths):
+            return "referenced"
+        return None
     finally:
         other.close()
 
@@ -166,7 +187,7 @@ def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
 def _workspace_in_use_by_other(
     conn: sqlite3.Connection, task_id: str, path: Path | str
 ) -> Optional[str]:
-    """Why *path* must be kept: ``"shared"``, ``"unknown"``, or None when free.
+    """Why *path* must be kept: ``"shared"``, ``"referenced"``, ``"unknown"``, or None.
 
     ``gc``, completion and deferred parent cleanup used to ``rmtree`` a shared
     ``workspace_path`` as soon as one of its tasks went terminal. Compare the
@@ -184,9 +205,14 @@ def _workspace_in_use_by_other(
         return "unknown"
     if not key:
         return None
+    # A body may use the persisted spelling (including ~ or a symlink) or the
+    # resolved one. Treat either as a pin, including references from non-children.
+    paths = tuple(dict.fromkeys((str(path), key)))
     try:
         if _conn_uses_path(conn, task_id, key):
             return "shared"
+        if _conn_references_path(conn, paths):
+            return "referenced"
     except sqlite3.Error as exc:
         _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
         return "unknown"
@@ -197,8 +223,9 @@ def _workspace_in_use_by_other(
         return "unknown"
     for db_file in siblings:
         try:
-            if _other_board_uses_path(db_file, task_id, key):
-                return "shared"
+            reason = _other_board_uses_path(db_file, task_id, key, paths)
+            if reason is not None:
+                return reason
         except (OSError, sqlite3.Error) as exc:
             _kb._log.warning(
                 "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
@@ -218,6 +245,12 @@ def _defer_shared_workspace_cleanup(
         _kb._log.warning(
             "Deferring workspace cleanup for task %s: %s is still used by "
             "another non-terminal task",
+            task_id, path,
+        )
+    elif reason == "referenced":
+        _kb._log.warning(
+            "Deferring workspace cleanup for task %s: %s is referenced by "
+            "a non-terminal task body or comment",
             task_id, path,
         )
     else:
