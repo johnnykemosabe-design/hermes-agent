@@ -19,6 +19,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.session_api_turn import api_runtime_locked
+from gateway.session_kanban import card_fallback_chain
 from gateway.turn_context import TurnContext
 from gateway.user_device_bridge import turn_device
 from hermes_cli.config import cfg_get
@@ -184,7 +185,7 @@ class GatewaySessionAgentMixin:
             gateway_session_key=ctx.session_key, persistence=getattr(runner, "persistence", None),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.
-            fallback_model=None if api_runtime_locked() else self._runner._refresh_fallback_model(),
+            fallback_model=None if api_runtime_locked() else card_fallback_chain(policy, runner._refresh_fallback_model()),
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=not bool(policy and policy.ignore_rules),
@@ -236,7 +237,10 @@ class GatewaySessionAgentMixin:
             with cache_lock:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
+            from gateway.session_policy import policy_for_source
+            policy = policy_for_source(runner, ctx.source)
+            chain = None if locked else card_fallback_chain(policy, runner._refresh_fallback_model())
+            self._runner._apply_fallback_chain_to_agent(agent, chain)
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
