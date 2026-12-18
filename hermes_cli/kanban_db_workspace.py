@@ -205,9 +205,20 @@ def _workspace_in_use_by_other(
         return "unknown"
     if not key:
         return None
-    # A body may use the persisted spelling (including ~ or a symlink) or the
-    # resolved one. Treat either as a pin, including references from non-children.
-    paths = tuple(dict.fromkeys((str(path), key)))
+    # A body may contract either the persisted or resolved home path to ~/.
+    # Keep the original spellings too (including a stored ~ or symlink).
+    spelled = str(path)
+    paths_by_spelling = dict.fromkeys((spelled, key))
+    try:
+        homes = (str(Path.home()), _path_key(Path.home().resolve(strict=False)))
+    except OSError as exc:
+        _kb._log.warning("Cannot resolve home for workspace %s: %s", path, exc)
+        return "unknown"
+    for candidate in (spelled, key):
+        for home in homes:
+            if candidate.startswith(home + os.sep):
+                paths_by_spelling["~/" + candidate[len(home) + 1:]] = None
+    paths = tuple(paths_by_spelling)
     try:
         if _conn_uses_path(conn, task_id, key):
             return "shared"

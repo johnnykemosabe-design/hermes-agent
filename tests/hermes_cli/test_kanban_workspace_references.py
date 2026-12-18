@@ -42,6 +42,34 @@ def test_direct_completion_keeps_workspace_cited_by_unrelated_open_body(board):
         assert (ws / "frozen.txt").read_text(encoding="utf-8") == "pinned source"
 
 
+@pytest.mark.parametrize("cleanup", ["direct", "parent", "gc"])
+@pytest.mark.parametrize("reference", ["body", "comment"])
+def test_incident_tilde_citation_keeps_absolute_stored_workspace(board, cleanup, reference):
+    with kbc.connect_closing() as conn:
+        source, ws = _scratch(conn, "finished source")
+        stored = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (source,)).fetchone()[0]
+        assert stored == str(ws) and stored.startswith(str(Path.home()))
+        cited = "~/" + str(ws.relative_to(Path.home())) + "/frozen.txt"
+        assert cited != stored and cited not in stored
+        reader = kb.create_task(
+            conn, title="unrelated reader", body=f"Use {cited}" if reference == "body" else "See comment",
+        )
+        if reference == "comment":
+            kb.add_comment(conn, reader, author="ops", body=f"Use {cited}")
+        if cleanup == "parent":
+            child = kb.create_task(conn, title="terminal child")
+            kb.link_tasks(conn, source, child)
+        assert kb.complete_task(conn, source, summary="source done")
+        if cleanup == "parent":
+            assert kb.complete_task(conn, child, summary="child done")
+        elif cleanup == "gc":
+            assert kb.archive_task(conn, source)
+    if cleanup == "gc":
+        args = argparse.Namespace(event_retention_days=0, log_retention_days=0)
+        assert kanban_ops._cmd_gc(args) == 0
+    assert (ws / "frozen.txt").read_text(encoding="utf-8") == "pinned source"
+
+
 def test_direct_completion_keeps_workspace_cited_only_in_open_comment(board):
     with kbc.connect_closing() as conn:
         source, ws = _scratch(conn, "finished source")
@@ -65,11 +93,13 @@ def test_child_completion_keeps_done_parent_cited_by_unrelated_open_body(board):
 
 
 @pytest.mark.parametrize("deferred_parent", [False, True], ids=["direct", "parent"])
-def test_terminal_body_and_comment_references_do_not_prevent_cleanup(board, deferred_parent):
+@pytest.mark.parametrize("citation_spelling", ["absolute", "tilde"])
+def test_terminal_body_and_comment_references_do_not_prevent_cleanup(board, deferred_parent, citation_spelling):
     with kbc.connect_closing() as conn:
         source, ws = _scratch(conn, "finished source")
-        old_reader = kb.create_task(conn, title="finished reader", body=f"Used {ws}/frozen.txt")
-        kb.add_comment(conn, old_reader, author="ops", body=f"Also used {ws}")
+        citation = str(ws) if citation_spelling == "absolute" else "~/" + str(ws.relative_to(Path.home()))
+        old_reader = kb.create_task(conn, title="finished reader", body=f"Used {citation}/frozen.txt")
+        kb.add_comment(conn, old_reader, author="ops", body=f"Also used {citation}")
         assert kb.complete_task(conn, old_reader, summary="no longer reading")
         if deferred_parent:
             child = kb.create_task(conn, title="terminal child")
