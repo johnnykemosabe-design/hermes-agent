@@ -109,10 +109,102 @@ class ProfileConfigUnavailable(RuntimeError):
     """The assignee's config backend could not serve it: an infrastructure spawn failure, never "no model"."""
 
 
+class WorkerPreflightRefusal(RuntimeError):
+    """The assigned profile cannot serve the card's explicit provider."""
+
+
+def worker_profile_for_spawn(task):
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    profile = normalize_profile_name(task.assignee)
+    try:
+        home = resolve_profile_env(profile)
+    except FileNotFoundError:
+        # Unpinned fixtures retain the client-side profile resolution path.
+        home = None
+    return profile, home
+
+
+def block_preflight_refusal(conn, task, error, result):
+    """Classify a refused spawn without spending the card's crash retry budget."""
+    if not isinstance(error, WorkerPreflightRefusal):
+        return False
+    from hermes_cli import kanban_db as kb
+    if kb.block_task(conn, task.id, kind='capability', reason=str(error), expected_run_id=task.current_run_id):
+        result.auto_blocked.append(task.id)
+    return True
+
+
+def _configured_route(config, provider):
+    from hermes_cli.config import is_provider_enabled
+    from hermes_cli.providers import custom_provider_aliases
+
+    providers = config.get('providers')
+    if isinstance(providers, dict):
+        for name, entry in providers.items():
+            if (isinstance(entry, dict) and is_provider_enabled(entry)
+                    and provider in custom_provider_aliases(str(entry.get('name') or name), str(name))
+                    and (entry.get('base_url') or entry.get('api') or entry.get('url'))):
+                return True
+    legacy = config.get('custom_providers')
+    for entry in legacy if isinstance(legacy, list) else ():
+        if (isinstance(entry, dict) and is_provider_enabled(entry)
+                and provider in custom_provider_aliases(str(entry.get('name') or ''))
+                and (entry.get('base_url') or entry.get('api') or entry.get('url'))):
+            return True
+    model = config.get('model')
+    return (provider == 'custom' and isinstance(model, dict)
+            and model.get('provider') == 'custom' and bool(model.get('base_url')))
+
+
+def _provider_present(provider, config):
+    """Existence only: opaque pool/singleton containers or scoped env names, never a key value.
+
+    Explicit aws_sdk routes delegate to the SDK chain, as runtime does (roles/SSO need not have
+    an env key or a local credential file). Do not probe that chain: it may fetch credentials.
+    """
+    from agent.secret_scope import current_secret_scope
+    from hermes_cli.auth import AuthError, PROVIDER_REGISTRY, read_credential_pool, resolve_provider
+
+    if _configured_route(config, provider):
+        return True
+    if provider == 'auto':
+        return False  # auto-detection resolves credentials, not a concrete provider pin
+    try:
+        canonical = 'openai-api' if provider == 'openai' else resolve_provider(provider)
+    except AuthError:
+        return False
+    if read_credential_pool(provider) or (canonical != provider and read_credential_pool(canonical)):
+        return True
+    registered = PROVIDER_REGISTRY.get(canonical)
+    if registered and registered.auth_type == 'aws_sdk':
+        return True
+    if _singleton_present(canonical):
+        return True
+    key_names = registered.api_key_env_vars if registered else ()
+    if canonical == 'openrouter':
+        key_names = ('OPENROUTER_API_KEY',)
+    scope = current_secret_scope()
+    return scope is not None and any(name in scope for name in key_names)
+
+
+def _singleton_present(provider):
+    """Match runtime's singleton seeding without loading/seeding a pool or looking up a token."""
+    from hermes_cli.auth import get_provider_auth_state
+    if provider not in ('openai-codex', 'xai-oauth', 'nous', 'minimax-oauth'):
+        return False
+    state = get_provider_auth_state(provider)
+    if not isinstance(state, dict):
+        return False
+    if provider in ('openai-codex', 'xai-oauth'):
+        tokens = state.get('tokens')  # structural container only
+        return isinstance(tokens, dict) and 'access_token' in tokens
+    return 'access_token' in state or (provider == 'nous' and 'agent_key' in state)
+
+
 def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
     """Raise (the caller records ``spawn_failed``) when the owner would refuse the card for a missing
-    model, with the reason in the task's worker log. Reads the assignee's effective config only (no
-    launch policy, credential or provider probe). A config backend outage (``ConfigBackendUnavailable``,
+    model, or its explicit provider has no route. Provider checks inspect existence only, never
+    resolve credentials. A config backend outage (``ConfigBackendUnavailable``,
     a ``SystemExit`` the dispatcher would not catch) raises ``ProfileConfigUnavailable`` instead."""
     from pathlib import Path
     from hermes_cli import kanban_db_dispatch as dispatch
@@ -125,17 +217,28 @@ def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
     try:
         home = resolve_profile_env(profile)
     except FileNotFoundError:
+        if task.provider_override:
+            raise WorkerPreflightRefusal(
+                f"provider_override {task.provider_override!r} has no credential/route in profile {task.assignee!r}")
         return  # no profile dir: the worker client resolves it (and refuses) itself
+    missing_provider = False
     try:
         with dispatch._worker_profile_scope(home):  # the spawn binds it too: an outage defers even a pinned card
-            if task.model_override:  # a pinned card runs its own model: no config read
-                return
-            _, unresolved = task_model(task, load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True))
+            if task.provider_override:
+                config = load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True)
+                missing_provider = not _provider_present(task.provider_override, config)
+            if task.model_override:  # no model lookup; provider pins still need the presence check above
+                unresolved = False
+            else:
+                _, unresolved = task_model(task, load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True))
     except ConfigBackendUnavailable as exc:
         raise ProfileConfigUnavailable(f"config backend unavailable for profile {profile}: {exc}") from exc
     except Exception:  # health: allow BLE001 -- unreadable config included: the owner decides; logged
         logger.debug("kanban model preflight for %s skipped", task.id, exc_info=True)
         return
+    if missing_provider:
+        raise WorkerPreflightRefusal(
+            f"provider_override {task.provider_override!r} has no credential/route in profile {task.assignee!r}")
     if not unresolved:
         return
     # A refusal spends the retry budget; once it blocks the card, set-model alone does not re-run it.

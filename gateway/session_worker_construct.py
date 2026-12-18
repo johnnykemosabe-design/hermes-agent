@@ -30,8 +30,9 @@ def _fallback_chain(authority, policy):
     if policy.ignore_user_config:
         from hermes_cli.fallback_config import get_fallback_chain
         return get_fallback_chain(policy.config(authority)) or None
+    from gateway.session_kanban import card_fallback_chain
     refresh = getattr(authority.runner, '_refresh_fallback_model', None)
-    return refresh() if refresh is not None else None
+    return card_fallback_chain(policy, refresh() if refresh is not None else None)
 
 
 def _ephemeral_prompt(authority, policy, chat_id, source=None):
@@ -161,6 +162,9 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
         frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
+    from gateway.session_kanban import card_route_pinned
+    pinned = card_route_pinned(policy)
+    fallback = fallback and not pinned
     provider = (frozen.get('model') or {}).get('provider')
     launch_url = json.loads(policy.request_json).get('base_url')
     if launch_url:
@@ -188,8 +192,16 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
         # the provider chain, which keeps the credential pool an explicit URL would drop.
         if not fallback:
             # Takes no config argument: it reads `frozen` only through the frozen_runtime_config scope above, so it must stay inside that `with`.
-            return resolve_runtime_provider(requested=provider, target_model=model,
-                explicit_base_url=launch_url, explicit_api_key=key), None
+            from hermes_cli.auth import AuthError
+            try:
+                return resolve_runtime_provider(requested=provider, target_model=model,
+                    explicit_base_url=launch_url, explicit_api_key=key), None
+            except AuthError as exc:
+                if not pinned:
+                    raise
+                raise AuthError(f'kanban card pinned route {provider}/{model}: {exc}',
+                    provider=exc.provider, code=exc.code, relogin_required=exc.relogin_required,
+                    retry_after=exc.retry_after, retryable=exc.retryable) from exc
         return resolve_runtime_with_fallback(frozen, requested=provider,
             explicit_api_key=key, explicit_base_url=launch_url, target_model=model)
 
