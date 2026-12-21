@@ -1008,7 +1008,6 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
-
     kind: str
     code: Optional[int]
     error_text: str
@@ -1019,6 +1018,7 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    receipt_transport_timeout: bool = False
 
     @property
     def run_outcome(self) -> str:
@@ -1138,27 +1138,39 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
             "FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            "WHERE status = 'running'"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (
+            _latest_run_event, apply_attempt_note, classified_receipt_timeout,
+            managed_run_exit_code, owner_reclaim_blocked,
+        )
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
                 continue
+            pid = row['worker_pid']
+            if pid is None:
+                # Adoption can die before worker_pid is bound. Only the owner's
+                # classified exact-attempt loss enters the charging crash path.
+                if not classified_receipt_timeout(conn, row['id']):
+                    continue
+                pid = _latest_run_event(conn, row['id'], 'worker_lost').get('pid')
+                if type(pid) is not int or pid <= 0:
+                    continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
             started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
             if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
                 continue
-            if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
+            if _worker_alive(pid, _kb._row_get(row, "worker_started_at")):
                 continue
             # An ambiguous receipt holds the card while the attempt may still run; once nothing
             # can be executing it (a dead bound interpreter, or a run that never bound one): crash.
             if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
                 continue
 
-            pid = int(row["worker_pid"])
+            pid = int(pid)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
@@ -1169,8 +1181,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                "  AND worker_pid IS ? AND claim_lock IS ?",
+                (retry_status, row["id"], row['worker_pid'], row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -1222,7 +1234,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
-        fp_counts[fp] = fp_counts.get(fp, 0) + 1
+        fp_counts[fp] = fp_counts.get(fp, 0) + int(not dead.receipt_transport_timeout)
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
         if dead.protocol_violation:
@@ -1270,7 +1282,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            is_systemic = not dead.receipt_transport_timeout and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.

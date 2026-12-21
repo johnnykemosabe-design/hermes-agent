@@ -78,6 +78,8 @@ async def worker_delegation_request(connection, ref, params):
         raise AuthorityRefusal('permission_denied')
     await store.aio.call(_verify, connection, ref, params, claim)
     require_serving(authority)
+    from gateway.worker_receipts.failure import observe_request
+    observe_request(authority, params, 'worker.persist')
 
     def persist_and_publish():
         result = persist_worker_delegation(store,

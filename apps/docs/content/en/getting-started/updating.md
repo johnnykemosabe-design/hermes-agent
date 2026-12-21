@@ -31,6 +31,65 @@ For a managed source installation:
 hermes update
 ```
 
+### Maintenance admission (opt-in)
+
+Source updates can opt into a root `config.yaml` maintenance gate. When
+`updates.maintenance_window` is absent or `null`, the gate (including pin checks
+and drain) is disabled. An empty mapping enables the following defaults:
+
+```yaml
+updates:
+  maintenance_window:
+    tz: America/Chicago
+    allow: ["20:30-04:45"]
+    deny: ["05:15-06:15"]
+    drain_ceiling_s: 2400
+    update_budget_s: 1200
+  pin_marker: /absolute/path/HERMES_RUNTIME_PIN  # optional; no default path
+```
+
+The shared apply entry, including a source-built Desktop handoff, checks
+**window → pin → drain** before update markers, owning-install re-exec,
+snapshots, writing fetches or gateway interruption. Named profiles use root
+policy. Read-only `--check` and planning bypass the guard. Allow ranges include
+the start but not the end, may cross midnight, and use the configured timezone.
+Deny ranges win; the remaining elapsed time must cover both configured budgets,
+including at DST transitions.
+
+A present pin marker must have a first whitespace-separated token exactly equal
+to the requested immutable target SHA. Empty or unreadable markers refuse; absent
+markers skip the check. The read-only target selection is reused by apply. Mutable
+branch delivery, and an owning-install redirect whose target cannot be certified
+locally, refuse rather than fetching or guessing from cached refs.
+
+The guard engages the existing pause mechanism with reason `update window drain`
+and an internal PID/start-time owner token. It reads every live dispatcher board
+without migrations or creating absent databases, polling every 30 seconds (or the
+remaining ceiling), and proceeds only at zero running tasks. Reaching the ceiling
+leaves running tasks and their retry budgets unchanged. Its own pause remains
+engaged through apply and is resumed on success, refusal or exception.
+
+Owned pause publication uses complete temporary bytes without replacing an
+operator pause. Partial/failed publication removes its temporary file. Cleanup
+never lifts a later operator replacement. Unknown, unreadable or unrecognized
+sentinels remain fail-safe. A subsequent guarded run may recover an abandoned
+guard pause only after proving its exact owner dead, including PID reuse.
+
+During drain, SIGTERM/SIGHUP clean up the owned pause then terminate with the
+original signal; SIGINT resumes and defers. The updater's already-installed
+SIGHUP-ignore protection is preserved. SIGKILL/power loss cannot run cleanup;
+recovery waits for another guarded drain or explicit operator `hermes resume`.
+
+Refusal prints one line, exits **75 (EX_TEMPFAIL)** and records a receipt with
+`outcome: deferred` and `deferred_reason: window | pin | drain_ceiling`.
+`hermes update --window-override CARD_ID` records `window_override` and bypasses
+only the window decision, never pin validation or drain. A deferred source-built
+Desktop handoff reopens the old bundle without swapping it. Bundled/package-owned
+updaters are not this source-update entry. Enabling this opt-in policy is a separate
+operator action; source installation alone does not enable it.
+
+### Source channels
+
 A source checkout of the official repository tracks the **stable** channel: the
 latest published `vX.Y.Z` GitHub release (never a draft, prerelease or canary tag),
 checked out at its exact commit. `hermes update` and the Desktop update button move
