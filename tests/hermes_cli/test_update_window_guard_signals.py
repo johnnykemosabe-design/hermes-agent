@@ -26,6 +26,20 @@ def _cli_home(tmp_path, *, ceiling=300):
 
 
 def _start_update(home, *, fault_script=None):
+    if fault_script is None:
+        # Publication precedes drain admission. Signal assertions for the drain
+        # phase must synchronize there, not race ESTOP's hard-link publication.
+        fault_script = home.parent / "observe_drain.py"
+        fault_script.write_text('''import os, pathlib, runpy, sys
+from hermes_cli import update_window_guard as guard
+drain = guard._drain
+def observed_drain(ceiling, override):
+    (pathlib.Path(os.environ["HERMES_HOME"]) / "drain-ready").write_text("entered")
+    return drain(ceiling, override)
+guard._drain = observed_drain
+sys.argv[0] = "hermes_cli.main"
+runpy.run_module("hermes_cli.main", run_name="__main__", alter_sys=True)
+''')
     env = dict(os.environ, HOME=str(home.parent), HERMES_HOME=str(home),
                TMPDIR=str(home.parent / "tmp"), HERMES_DISABLE_LAZY_INSTALLS="1",
                PYTHONPATH=str(Path(__file__).resolve().parents[2]))
@@ -43,7 +57,10 @@ def _start_update(home, *, fault_script=None):
 
 
 def _wait_for_pause(proc, home):
-    assert wait_until(lambda: (home / "ESTOP").exists() or proc.poll() is not None, timeout=30)
+    # The observed call is already inside update_guard's KeyboardInterrupt
+    # boundary. Early-engagement tests use their separate write/publish barriers.
+    assert wait_until(lambda: (home / "drain-ready").exists() or proc.poll() is not None,
+                      timeout=30)
     assert proc.poll() is None, proc.communicate(timeout=5)[0]
     assert (home / "ESTOP").exists()
 
