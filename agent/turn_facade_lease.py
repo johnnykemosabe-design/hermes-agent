@@ -251,7 +251,7 @@ class DurableTurnLease:
         patience = self._authority_deadline - _REFRESH_EXPIRY_MARGIN_S - started
         if patience <= 0:
             return self._stop_on_exhausted_authority()
-        patience_s = min(_REFRESH_WRITE_PATIENCE_S, patience)
+        patience_s = min(_REFRESH_WRITE_PATIENCE_S, patience) if self.persistence is not None else patience
         try:
             if (
                 self.persistence.coordination.refresh_turn_lease(
