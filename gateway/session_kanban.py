@@ -62,6 +62,19 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def card_route_pinned(policy):
+    """Only dispatcher-frozen task overrides pin a card, not the profile's default model."""
+    if policy is None or getattr(policy, 'source', None) != 'kanban':
+        return False
+    request = json.loads(policy.request_json)
+    return bool(request.get('model') or request.get('provider'))
+
+
+def card_fallback_chain(policy, inherited):
+    from hermes_cli.fallback_config import scoped_fallback_chain
+    return scoped_fallback_chain(inherited, None, pinned=card_route_pinned(policy), owner='kanban card')
+
+
 def kanban_launch_policy(task, cwd, config, private=None):
     """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
@@ -292,6 +305,13 @@ def _run_worker_turns(agent, frame, history):
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
+        if code and isinstance(result, dict) and frame['policy'].get('source') == 'kanban':
+            from gateway.session_policy import restore_policy
+            policy = restore_policy(frame['policy'])
+            if card_route_pinned(policy):
+                label = f'kanban card pinned route {policy.provider}/{policy.model}'
+                result = {**result, 'error': f"{label}: {result.get('error') or 'turn failed'}",
+                          'final_response': f"{label} failed (inherited fallback disabled).\n{result.get('final_response') or ''}"}
         if isinstance(result, dict):
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.
