@@ -64,7 +64,7 @@ def build_kanban_policy(connection, params, config):
 
 def card_route_pinned(policy):
     """Only dispatcher-frozen task overrides pin a card, not the profile's default model."""
-    if policy is None or policy.source != 'kanban':
+    if policy is None or getattr(policy, 'source', None) != 'kanban':
         return False
     request = json.loads(policy.request_json)
     return bool(request.get('model') or request.get('provider'))

@@ -186,3 +186,11 @@ def test_seeded_presence_reads_names_not_secret_values(monkeypatch, provider, st
     monkeypatch.setattr('agent.credential_pool.load_pool', lambda *a: pytest.fail('pool resolution'))
     monkeypatch.setattr('agent.bedrock_adapter.has_aws_credentials', lambda *a, **kw: pytest.fail('SDK resolution'))
     assert _provider_present(provider, {}) is True
+
+
+def test_nous_agent_key_alone_is_not_a_runtime_route(monkeypatch):
+    from hermes_cli.kanban_worker_preflight import _singleton_present
+
+    monkeypatch.setattr('hermes_cli.auth.get_provider_auth_state',
+                        lambda provider: {'agent_key': object()})
+    assert _singleton_present('nous') is False

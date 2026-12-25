@@ -198,7 +198,7 @@ def _singleton_present(provider):
     if provider in ('openai-codex', 'xai-oauth'):
         tokens = state.get('tokens')  # structural container only
         return isinstance(tokens, dict) and 'access_token' in tokens
-    return 'access_token' in state or (provider == 'nous' and 'agent_key' in state)
+    return 'access_token' in state
 
 
 def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
