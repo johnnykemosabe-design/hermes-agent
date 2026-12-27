@@ -58,8 +58,8 @@ def test_import_reports_older_kanban_board(tmp_path, monkeypatch, capsys, board_
 
 def test_a_writer_refilling_the_board_after_the_restore_does_not_hide_the_rollback(
         tmp_path, monkeypatch, capsys):
-    """The warning compares the archive's board with the pre-import one, not with whatever a
-    live dispatcher wrote to the destination after the restore landed."""
+    """A resident dispatcher refuses a restored population collapse; that refusal
+    preserves the restored board and cannot suppress its older-backup warning."""
     from hermes_cli import backup_restore
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
@@ -68,9 +68,15 @@ def test_a_writer_refilling_the_board_after_the_restore_does_not_hide_the_rollba
 
     def restore_then_dispatcher_writes(src, dst):
         ok = restore(src, dst)
-        with kbc.connect_closing(dst) as conn:
-            for i in range(2):
-                kb.create_task(conn, title=f"Concurrent {i}", workspace_kind="scratch")
+        assert ok
+        before = dst.read_bytes()
+        with pytest.raises(RuntimeError, match="card count collapsed from 3 to 2"):
+            with kbc.connect_closing(dst) as conn:
+                for i in range(2):
+                    kb.create_task(conn, title=f"Concurrent {i}", workspace_kind="scratch")
+        assert dst.read_bytes() == before
+        with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as reader:
+            assert reader.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
         return ok
 
     monkeypatch.setattr(backup_restore, "_safe_restore_db", restore_then_dispatcher_writes)

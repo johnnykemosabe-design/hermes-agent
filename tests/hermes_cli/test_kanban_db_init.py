@@ -4,6 +4,8 @@ import contextlib
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 
@@ -147,13 +149,10 @@ def _tables(path: Path) -> set[str]:
 
 
 def test_connect_reinitializes_schema_when_db_file_vanished(tmp_path, monkeypatch):
-    """#83445: the schema cache is process-local, but the schema is on disk.
+    """#83445's former auto-recreate is superseded by G1's loud refusal.
 
-    A long-lived process (gateway, dispatcher, dashboard API) that already
-    initialized a path keeps taking the ``_INITIALIZED_PATHS`` fast path after
-    the file is deleted underneath it. SQLite recreates an empty DB on the next
-    open, so every query then fails with ``no such table: tasks`` and the board
-    renders empty until that process itself is restarted.
+    A cached gateway must not silently replace a vanished dispatch bus with
+    an empty one. Keep this historical scenario, but require no recreation.
     """
     db_path = _default_board_db(tmp_path, monkeypatch)
 
@@ -169,9 +168,10 @@ def test_connect_reinitializes_schema_when_db_file_vanished(tmp_path, monkeypatc
     for suffix in ("", "-wal", "-shm"):
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
 
-    with kbc.connect_closing(db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
-    assert "tasks" in _tables(db_path)
+    with pytest.raises(kbc.KanbanBoardChangedError, match="disappeared"):
+        with kbc.connect_closing(db_path):
+            pass
+    assert not db_path.exists()
 
 
 def test_connect_reinitializes_schema_when_db_replaced_by_empty_file(tmp_path, monkeypatch):
@@ -187,18 +187,16 @@ def test_connect_reinitializes_schema_when_db_replaced_by_empty_file(tmp_path, m
     sqlite3.connect(str(db_path)).close()
     assert "tasks" not in _tables(db_path)
 
-    with kbc.connect_closing(db_path) as conn:
-        conn.execute(
-            "INSERT INTO tasks (id, title, status, created_at) VALUES ('t-2', 'T', 'ready', 1000)"
-        )
-        conn.commit()
-    assert "tasks" in _tables(db_path)
+    before = db_path.read_bytes()
+    with pytest.raises(kbc.KanbanBoardChangedError, match="identity changed|native tasks schema"):
+        with kbc.connect_closing(db_path):
+            pass
+    assert db_path.read_bytes() == before
+    assert "tasks" not in _tables(db_path)
 
 
 def test_healthy_fast_path_stays_lock_free(tmp_path, monkeypatch):
-    """The self-heal must cost nothing in steady state: an intact cached path
-    still skips the cross-process init lock (#36644), and only pays for it when
-    the schema is actually gone."""
+    """Healthy cached connections and refused replacements skip the init flock."""
     db_path = _default_board_db(tmp_path, monkeypatch)
 
     with kbc.connect_closing(db_path):
@@ -220,6 +218,8 @@ def test_healthy_fast_path_stays_lock_free(tmp_path, monkeypatch):
     assert locks == []
 
     db_path.unlink()
-    with kbc.connect_closing(db_path):
-        pass
-    assert len(locks) == 1
+    with pytest.raises(kbc.KanbanBoardChangedError, match="disappeared"):
+        with kbc.connect_closing(db_path):
+            pass
+    assert locks == []
+    assert not db_path.exists()

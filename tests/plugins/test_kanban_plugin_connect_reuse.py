@@ -40,7 +40,7 @@ def client(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    kb.init_db()
+    # Leave the board genuinely absent: the first request must initialize it.
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     return TestClient(app)
@@ -62,8 +62,8 @@ def test_reads_do_not_rerun_the_integrity_probe(client, monkeypatch):
 
 
 def test_restoring_an_older_db_at_the_same_path_is_migrated(client, tmp_path):
-    # A backup restore swaps in a populated board from before task_runs existed. The
-    # warmed path cache must not vouch for the new file: it gets the migration pass.
+    # Keep the historical node ID for outcome parity, but require G1's contract:
+    # a replacement inode cannot be silently adopted or migrated by a warm reader.
     assert client.post("/api/plugins/kanban/tasks", json={"title": "kept"}).status_code == 200
     assert client.get("/api/plugins/kanban/board").status_code == 200
     db = Path(kb.kanban_db_path())
@@ -77,20 +77,21 @@ def test_restoring_an_older_db_at_the_same_path_is_migrated(client, tmp_path):
         Path(str(db) + suffix).unlink(missing_ok=True)
     os.replace(snapshot, db)
 
-    r = client.get("/api/plugins/kanban/board")
-    assert r.status_code == 200, r.text
-    titles = [t["title"] for c in r.json()["columns"] for t in c["tasks"]]
-    assert titles == ["kept"]
+    before = db.read_bytes()
+    identity = (db.stat().st_dev, db.stat().st_ino, db.stat().st_size)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        client.get("/api/plugins/kanban/board")
+    assert db.read_bytes() == before
+    assert (db.stat().st_dev, db.stat().st_ino, db.stat().st_size) == identity
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT title FROM tasks").fetchall() == [("kept",)]
+        assert reader.execute("SELECT 1 FROM sqlite_master WHERE name='task_runs'").fetchone() is None
 
 
 def test_fresh_board_still_self_heals_on_first_request(client, tmp_path):
-    # A missing DB file is created and initialised by the first API call.
+    # Never opened, not an accepted board deleted beneath a resident process.
     db = Path(kb.kanban_db_path())
-    with kbc._INIT_LOCK:
-        kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
-    db.unlink()
-    for suffix in ("-wal", "-shm"):
-        Path(str(db) + suffix).unlink(missing_ok=True)
+    assert not db.exists()
     r = client.post("/api/plugins/kanban/tasks", json={"title": "after reset"})
     assert r.status_code == 200, r.text
     titles = [t["title"] for c in client.get("/api/plugins/kanban/board").json()["columns"] for t in c["tasks"]]
