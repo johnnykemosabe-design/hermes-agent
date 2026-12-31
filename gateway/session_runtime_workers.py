@@ -74,7 +74,7 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -83,6 +83,9 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     retirement joins it, and shielded, so a cancelled caller cannot separate a commit from it.
     ``ordered`` writes (admissions) commit in call order, as they did on the loop: worker threads
     alone would let a later input take an earlier FIFO position.
+
+    ``prepare()`` is an optional async pre-admission snapshot, run inside the same ordering
+    reservation as its write. Its own read deadline must refuse before ``write()`` is called.
 
     ``after(result)`` (an admission's drain scheduling) runs in the CALLER's own step once the
     write returns, as it did when admission was synchronous: the caller registers its delivery
@@ -96,8 +99,12 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     async def run():
         if ordered:
             async with order:
+                if prepare is not None:
+                    await prepare()
                 result = await asyncio.to_thread(write)
         else:
+            if prepare is not None:
+                await prepare()
             result = await asyncio.to_thread(write)
         if then is None:
             return result

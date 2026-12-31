@@ -16,6 +16,52 @@ from hermes_state_runtime import RuntimeStoreError, admit_session_input, list_se
 
 logger = logging.getLogger(__name__)
 
+# Bound pre-admission I/O, never the shielded commit (which may already own a FIFO row).
+_AUTOMATION_READ_TIMEOUT_S = 10.0
+
+
+async def _automation_read(authority, read, *args):
+    """One physical reader per authority, even after a waiter times out.
+
+    A thread cannot be killed by cancelling its asyncio waiter. Retain it until physical
+    completion, discard abandoned results, and refuse retries rather than filling the pool
+    with more readers of the same stalled store. No callback here can admit an input.
+    """
+    import asyncio
+    from gateway.session_runtime_workers import track_mutation
+    pending = getattr(authority, '_automation_read_task', None)
+    if pending is not None and not pending.done():
+        raise RuntimeStoreError('storage_unavailable')
+    task = track_mutation(authority, asyncio.to_thread(read, *args))
+    authority._automation_read_task = task
+
+    def finished(done):
+        if authority._automation_read_task is done:
+            authority._automation_read_task = None
+    task.add_done_callback(finished)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), _AUTOMATION_READ_TIMEOUT_S)
+    except TimeoutError as exc:
+        logger.warning('automation authority read timed out after %.1fs; wake retained for retry',
+                       _AUTOMATION_READ_TIMEOUT_S)
+        raise RuntimeStoreError('storage_unavailable') from exc
+
+
+def _automation_route_guard(authority, event):
+    """A read may yield to /new or /stop; never commit its now-stale route snapshot."""
+    from gateway.session_detached import route_entry
+    key = event.metadata.get('gateway_session_key') or authority.runner._session_key_for_source(event.source)
+    entry = route_entry(authority, key)
+    target = entry.session_id if entry is not None else None
+    generation = authority.route_epoch(key)
+
+    def guard(_conn=None):
+        current = route_entry(authority, key)
+        if (current is None or current.suspended or current.session_id != target
+                or authority.route_epoch(key) != generation):
+            raise RuntimeStoreError('admission_conflict')
+    return guard
+
 
 def producer_identity(runner, event):
     identity = runner._completion_delivery_identity(event)
@@ -607,33 +653,59 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
     batch absorbs (``_fold_queued``), given the tick admission ids it may sit behind."""
-    authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
-    from gateway.session_authority import LiveSession
-    sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
-    ref = SessionRef(authority.profile_id, sid)
-    source, envelope = event.source, payload.get('native_text_v1')
-    if envelope is not None and 'relay' in envelope['provenance']:
-        # A restored origin carries no relay trust: bind the source the snapshot verified, or the
-        # drain resolves no adapter for this session after a restart.
-        from gateway.session_envelope import restore_native_source
-        source = restore_native_source(payload, authority.runner)
-    authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
     from functools import partial
+    from gateway.session_authority import LiveSession
+    from gateway.session_detached import detached_route_of
     from gateway.session_runtime_workers import tracked_write
-    admitted, replaced = partial(authority._admitted, ref, event), []
-    if replaces is not None:
-        def admitted(row, admitted=admitted):
-            if replaced:  # the guard ran in the committed write; an exact replay runs no guard
-                authority._settle_cancelled(ref, replaces)
-            return admitted(row)
-    return await tracked_write(authority, partial(
-        admit_session_input, authority.db, epoch=authority.epoch, principal_id='automation:' + entry.session_key,
-        session_id=ref.session_id, request_id=identity, payload=deepcopy(payload),
-        _authorize_write=authority._admission_gate(replaces and (
+    authority._require_admission_open()
+    prepared = {}
+
+    async def prepare():
+        authority._require_admission_open()
+        # Local restoration publishes adapter/source/session state and stays on its owner loop.
+        # Native snapshots only observe routing/connector state and read the authority ledger.
+        local = event.source.platform == Platform.LOCAL or detached_route_of(event.source)
+        guard = None if local else _automation_route_guard(authority, event)
+        if local:
+            payload, entry = snapshot_automation(authority, adapter, event, identity)
+        else:
+            payload, entry = await _automation_read(authority, snapshot_automation, authority, adapter, event, identity)
+            if guard is not None:
+                guard()
+        authority._require_admission_open()
+        sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
+        ref = SessionRef(authority.profile_id, sid)
+        source, envelope = event.source, payload.get('native_text_v1')
+        if envelope is not None and 'relay' in envelope['provenance']:
+            # Bind the committed human source's private proof, not an untrusted stored origin.
+            from gateway.session_envelope import restore_native_source
+            source = restore_native_source(payload, authority.runner)
+        authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
+        admitted, replaced = partial(authority._admitted, ref, event), []
+        if replaces is not None:
+            def admitted(row, admitted=admitted):
+                if replaced:
+                    authority._settle_cancelled(ref, replaces)
+                return admitted(row)
+        replace_guard = (None if replaces is None else
             _replace_queued(replaces, ref.session_id, replaced) if fold is None
-            else _fold_queued(replaces, ref.session_id, replaced, fold)))),
-        then=admitted, ordered=True, after=partial(authority._schedule_admitted, ref))
+            else _fold_queued(replaces, ref.session_id, replaced, fold))
+
+        def authorize(conn):
+            if guard is not None:
+                guard(conn)
+            if replace_guard is not None:
+                replace_guard(conn)
+        prepared.update(ref=ref, admitted=admitted, write=partial(
+            admit_session_input, authority.db, epoch=authority.epoch, principal_id='automation:' + entry.session_key,
+            session_id=ref.session_id, request_id=identity, payload=deepcopy(payload),
+            _authorize_write=authority._admission_gate(authorize)))
+
+    # Reserve the existing FIFO write position BEFORE awaiting the snapshot, so a later input
+    # cannot overtake this one. A timed-out read raises before write() can own a durable row.
+    return await tracked_write(authority, lambda: prepared['write'](), prepare=prepare,
+        then=lambda row: prepared['admitted'](row), ordered=True,
+        after=lambda row: authority._schedule_admitted(prepared['ref'], row))
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
@@ -850,7 +922,13 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         await authority.admit_automation(adapter, event, identity)
         return True
     from gateway.session_envelope import restore_native
-    envelope = committed_route_envelope(authority, entry)
+    # This first lookup and the snapshot inside admit_automation both read the authority DB.
+    target, generation = entry.session_id, authority.route_epoch(key)
+    envelope = await _automation_read(authority, committed_route_envelope, authority, entry)
+    current = route_entry(authority, key)
+    if (current is None or current.suspended or current.session_id != target
+            or authority.route_epoch(key) != generation):
+        raise RuntimeStoreError('admission_conflict')
     if envelope is None:
         return False
     # The route's committed source, which ``snapshot_automation`` re-derives and compares.
