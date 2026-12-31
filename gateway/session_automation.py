@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 _AUTOMATION_READ_TIMEOUT_S = 10.0
 
 
-async def _automation_read(authority, read, *args):
+async def _automation_read(authority, read, *args, deadline=None):
     """One physical reader per authority, including after deadline/cancellation.
 
     Healthy concurrent callers wait within their own bound, then do their own read. Only
@@ -34,7 +34,7 @@ async def _automation_read(authority, read, *args):
     import asyncio
     from gateway.session_runtime_workers import track_mutation
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _AUTOMATION_READ_TIMEOUT_S
+    deadline = loop.time() + _AUTOMATION_READ_TIMEOUT_S if deadline is None else deadline
     try:
         while (pending := getattr(authority, '_automation_read_task', None)) is not None and not pending.done():
             if loop.time() >= authority._automation_read_deadline:
@@ -781,12 +781,15 @@ def restore_local_automation(authority, ref, row):
     return restore_origin(event, descriptor)
 
 
-async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None):
+async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
+                           _prepare=None):
     """``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
     batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``replay``: an
-    ``AdmissionReplay`` the write stamps with created-versus-existing."""
+    ``AdmissionReplay`` the write stamps with created-versus-existing. ``_prepare`` is the native
+    route-wake's private committed-source lookup, inside this SAME ordered reservation: False
+    leaves its no-envelope adapter fallback unchanged, with no ledger row or drain scheduled."""
     import asyncio
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_detached import detached_route_of
@@ -806,9 +809,12 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
 
     async def run(write):
         authority._require_admission_open()
+        deadline = asyncio.get_running_loop().time() + _AUTOMATION_READ_TIMEOUT_S
+        if _prepare is not None and not await _prepare(deadline):
+            return False
         # Local restoration publishes adapter/session state; keep it on its owner loop.
         payload, entry = (snapshot_automation(authority, adapter, event, identity) if local else
-                          await _automation_read(authority, snapshot))
+                          await _automation_read(authority, snapshot, deadline=deadline))
         authority._require_admission_open()
         sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
         ref = SessionRef(authority.profile_id, sid)
@@ -821,6 +827,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         return await asyncio.to_thread(write)
 
     def admitted(row):
+        if row is False:
+            return False  # the route held no committed native source to borrow
         if replaced:  # cancelled in the committed write; an exact replay cancels nothing
             authority._settle_cancelled(prepared['ref'], replaces)
         return authority._admitted(prepared['ref'], event, row)
@@ -843,7 +851,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     # runner executes INSIDE serving's ordered reservation: later human input cannot overtake
     # the yielding snapshot. Its deadline expires before admit() can own any durable row.
     return await tracked_write(authority, admit, runner=run, then=admitted, ordered=True,
-        after=lambda row: authority._schedule_admitted(prepared['ref'], row),
+        after=lambda row: authority._schedule_admitted(prepared['ref'], row) if row is not False else None,
         refused=lambda exc: authority._wake_full_fifo(prepared['ref'], exc) if 'ref' in prepared else None)
 
 
@@ -1081,23 +1089,28 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         guard()
         return envelope
 
-    envelope = await _automation_read(authority, read_envelope)
-    # No SQLite on the loop: compression validation ran in read_envelope and runs again
-    # in the snapshot/write guard. A user boundary after that read still invalidates it.
-    current = route_entry(authority, key)
-    if current is None or current.suspended or authority.route_epoch(key) != generation:
-        raise AuthorityRefusal('admission_conflict')
-    if envelope is None:
-        return False
-    # The route's committed source, which ``snapshot_automation`` re-derives and compares.
-    restored = restore_native({'text': text, 'native_text_v1': {
-        k: v for k, v in envelope.items() if k != 'media'}}, runner)
-    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=restored.source, internal=True,
+    async def prepare_source(deadline):
+        envelope = await _automation_read(authority, read_envelope, deadline=deadline)
+        # No SQLite on the loop: compression validation ran in read_envelope and runs again
+        # in the snapshot/write guard. A user boundary after that read still invalidates it.
+        current = route_entry(authority, key)
+        if current is None or current.suspended or authority.route_epoch(key) != generation:
+            raise AuthorityRefusal('admission_conflict')
+        if envelope is None:
+            return False
+        restored = restore_native({'text': text, 'native_text_v1': {
+            k: v for k, v in envelope.items() if k != 'media'}}, runner)
+        event.source = restored.source
+        return True
+
+    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                          message_id=identity, metadata={'gateway_session_key': key,
                                                         'gateway_session_id': target,
                                                         **(metadata or {})})
     # A heartbeat-form wake (``/loop … --later --forever``) delivers as quietly as a heartbeat did.
     event._heartbeat_session_id = heartbeat_session_id
     restore_origin(event, {'identity': identity})
-    await authority.admit_automation(adapter, event, identity, replay=replay)
-    return True
+    # The method on SessionAuthority delegates here. Both preparation reads must hold ONE
+    # reservation; doing the first before that method would let later human input overtake.
+    result = await admit_automation(authority, adapter, event, identity, replay=replay, _prepare=prepare_source)
+    return result is not False

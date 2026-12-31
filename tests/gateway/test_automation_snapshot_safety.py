@@ -9,7 +9,8 @@ from tests.waiting import async_wait_until
 
 
 @pytest.mark.asyncio
-async def test_snapshot_reserves_its_fifo_position_before_yielding(monkeypatch):
+@pytest.mark.parametrize('stage', ['committed_route_envelope', 'snapshot_automation'])
+async def test_snapshot_reserves_its_fifo_position_before_yielding(monkeypatch, stage):
     import gateway.session_automation as automation
     from gateway.platforms.event import MessageEvent
     from gateway.wake import deliver_wake
@@ -18,7 +19,7 @@ async def test_snapshot_reserves_its_fifo_position_before_yielding(monkeypatch):
     runner, adapter, authority, source = await authority_route(monkeypatch, executed)
     await start_human_turn(runner, adapter, authority, source, None)
     entered, later_waiting, release = asyncio.Event(), asyncio.Event(), threading.Event()
-    loop, snapshot = asyncio.get_running_loop(), automation.snapshot_automation
+    loop, snapshot = asyncio.get_running_loop(), getattr(automation, stage)
 
     class ObservedLock(asyncio.Lock):
         async def acquire(self):
@@ -28,18 +29,24 @@ async def test_snapshot_reserves_its_fifo_position_before_yielding(monkeypatch):
 
     authority._ordered_writes = ObservedLock()
 
-    def held_snapshot(*args):
+    def held_snapshot(*args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         release.wait(5)
-        return snapshot(*args)
+        return snapshot(*args, **kwargs)
 
-    monkeypatch.setattr(automation, 'snapshot_automation', held_snapshot)
+    monkeypatch.setattr(automation, stage, held_snapshot)
     wake = asyncio.create_task(deliver_wake(adapter, text='WAKE', source=source))
     human = None
     try:
         await asyncio.wait_for(entered.wait(), 10)
         human = asyncio.create_task(adapter.handle_message(MessageEvent(text='B', source=source, message_id='B')))
-        await asyncio.wait_for(later_waiting.wait(), 10)
+        waiting = asyncio.create_task(later_waiting.wait())
+        try:
+            await asyncio.wait({human, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert later_waiting.is_set(), 'a later human overtook the pending authority read'
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
         assert executed == ['A'], 'a later human input overtook the pending snapshot'
     finally:
         release.set()

@@ -80,3 +80,43 @@ async def test_plugin_input_racing_native_wake_is_admitted(monkeypatch):
     assert accepted is True, 'healthy overlap dropped the plugin input'
     assert wake_result is None
     await async_wait_until(lambda: len(executed) == 3, what='plugin and wake to execute')
+
+
+@pytest.mark.asyncio
+async def test_route_lookup_and_snapshot_share_one_read_deadline(monkeypatch):
+    import gateway.session_automation as automation
+    from gateway.wake import WakeNotAccepted, deliver_wake
+
+    executed = []
+    runner, adapter, authority, source = await authority_route(monkeypatch, executed)
+    await start_human_turn(runner, adapter, authority, source, None)
+    first, release = threading.Event(), threading.Event()
+    timer = threading.Timer(1.3, first.set)
+    envelope, snapshot = automation.committed_route_envelope, automation.snapshot_automation
+
+    def first_read(*args, **kwargs):
+        first.wait(4)
+        return envelope(*args, **kwargs)
+
+    def second_read(*args, **kwargs):
+        release.wait(5)
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(automation, 'committed_route_envelope', first_read)
+    monkeypatch.setattr(automation, 'snapshot_automation', second_read)
+    monkeypatch.setattr(automation, '_AUTOMATION_READ_TIMEOUT_S', 2, raising=False)
+    started = asyncio.get_running_loop().time()
+    timer.start()
+    try:
+        with pytest.raises(WakeNotAccepted) as refusal:
+            await deliver_wake(adapter, text='TIMEOUT', source=source)
+        assert refusal.value.reason == 'storage_unavailable'
+        assert asyncio.get_running_loop().time() - started < 3, 'the second read reset the wake deadline'
+        assert executed == ['A']
+    finally:
+        first.set()
+        release.set()
+        timer.cancel()
+        await async_wait_until(lambda: not getattr(authority, '_automation_read_task', None),
+                               what='the timed-out physical read to retire')
+    assert executed == ['A'], 'late physical completion admitted the timed-out wake'
