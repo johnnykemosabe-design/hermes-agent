@@ -20,6 +20,62 @@ from session_rules.automation import automation_descriptor as _descriptor
 
 logger = logging.getLogger(__name__)
 
+# Bound observations before admission, never a commit that may already own a FIFO row.
+_AUTOMATION_READ_TIMEOUT_S = 10.0
+
+
+async def _automation_read(authority, read, *args):
+    """One physical reader per authority, including after deadline/cancellation.
+
+    Healthy concurrent callers wait within their own bound, then do their own read. Only
+    an expired reader fails fast; retries never fill the pool with stuck physical threads.
+    An abandoned result cannot admit anything, and retirement still joins its tracked task.
+    """
+    import asyncio
+    from gateway.session_runtime_workers import track_mutation
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _AUTOMATION_READ_TIMEOUT_S
+    try:
+        while (pending := getattr(authority, '_automation_read_task', None)) is not None and not pending.done():
+            if loop.time() >= authority._automation_read_deadline:
+                raise AuthorityRefusal('storage_unavailable')
+            done, _ = await asyncio.wait({pending}, timeout=max(
+                0, min(deadline, authority._automation_read_deadline) - loop.time()))
+            if not done:
+                raise TimeoutError
+            # A different caller's failure is not ours; its observer/tracker consumes it.
+        if loop.time() >= deadline:
+            raise TimeoutError
+        task = track_mutation(authority, asyncio.to_thread(read, *args))
+        authority._automation_read_task = task
+        authority._automation_read_deadline = deadline
+
+        def finished(done):
+            if authority._automation_read_task is done:
+                authority._automation_read_task = None
+        task.add_done_callback(finished)
+        return await asyncio.wait_for(asyncio.shield(task), max(0, deadline - loop.time()))
+    except TimeoutError as exc:
+        logger.warning('automation authority read timed out after %.1fs; wake retained for retry',
+                       _AUTOMATION_READ_TIMEOUT_S)
+        raise AuthorityRefusal('storage_unavailable') from exc
+
+
+def _automation_route_guard(authority, key):
+    """A worker-side guard: a yielding read must not cross /new, /stop or suspension."""
+    from gateway.session_detached import route_entry
+    entry = route_entry(authority, key)
+    target = entry.session_id if entry is not None else None
+    generation = authority.route_epoch(key)
+
+    def guard():
+        current = route_entry(authority, key)
+        if (current is None or current.suspended or authority.route_epoch(key) != generation
+                or current.session_id != target
+                and authority_persistence(authority).lineage.tip(target) != current.session_id):
+            raise AuthorityRefusal('admission_conflict')
+    return guard
+
 
 @dataclass
 class AdmissionReplay:
@@ -440,8 +496,17 @@ def committed_route_envelope(authority, entry, *, human_only=False, user_id=None
     automation wake's own envelope, so a reused route cannot launder a sender through it;
     ``user_id`` keeps a shared route's wake on the producer's own authenticated sender."""
     # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip.
-    prior = authority_persistence(authority).admissions.list(session_id=authority.logical_owner(entry.session_id),
-                                                             pending_only=False)
+    admissions = authority_persistence(authority).admissions
+    owner = authority.logical_owner(entry.session_id)
+    if not human_only and user_id is None:
+        latest = admissions.latest_admission(session_id=owner, payload_marker='native_text_v1')
+        envelope = latest.payload.get('native_text_v1') if latest is not None else None
+        if envelope:
+            return envelope if 'provenance' in envelope else None
+        if latest is None:
+            return None
+    # Requester-filtered wakes must still search for that human; preserve the old selection.
+    prior = admissions.list(session_id=owner, pending_only=False)
     for row in reversed(prior):
         envelope = row.payload.get('native_text_v1')
         if not envelope or (human_only and 'automation' in envelope):
@@ -722,50 +787,64 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
     batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``replay``: an
     ``AdmissionReplay`` the write stamps with created-versus-existing."""
-    authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
-    from gateway.session_authority import LiveSession
-    sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
-    ref = SessionRef(authority.profile_id, sid)
-    source, envelope = event.source, payload.get('native_text_v1')
-    if envelope is not None and 'relay' in envelope['provenance']:
-        # A restored origin carries no relay trust: bind the source the snapshot verified, or the
-        # drain resolves no adapter for this session after a restart.
-        from gateway.session_envelope import restore_native_source
-        source = restore_native_source(payload, authority.runner)
-    authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
-    from functools import partial
+    import asyncio
+    from gateway.session_authority import LiveSession, admission_row
+    from gateway.session_detached import detached_route_of
     from gateway.session_runtime_workers import tracked_write
-    from gateway.session_authority import admission_row
-    admitted, replaced = partial(authority._admitted, ref, event), []
-    if replaces is not None:
-        def admitted(row, admitted=admitted):
-            if replaced:  # cancelled in the committed write; an exact replay cancels nothing
-                authority._settle_cancelled(ref, replaces)
-            return admitted(row)
-    store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
+    authority._require_admission_open()
+    local = event.source.platform == Platform.LOCAL or detached_route_of(event.source)
+    key = event.metadata.get('gateway_session_key') or authority.runner._session_key_for_source(event.source)
+    guard = None if local else _automation_route_guard(authority, key)
+    prepared, replaced = {}, []
+
+    def snapshot():
+        result = snapshot_automation(authority, adapter, event, identity)
+        if guard is not None:
+            guard()  # the reset-ancestor walk and route validation both stay off-loop
+        return result
+
+    async def run(write):
+        authority._require_admission_open()
+        # Local restoration publishes adapter/session state; keep it on its owner loop.
+        payload, entry = (snapshot_automation(authority, adapter, event, identity) if local else
+                          await _automation_read(authority, snapshot))
+        authority._require_admission_open()
+        sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
+        ref = SessionRef(authority.profile_id, sid)
+        source, envelope = event.source, payload.get('native_text_v1')
+        if envelope is not None and 'relay' in envelope['provenance']:
+            from gateway.session_envelope import restore_native_source
+            source = restore_native_source(payload, authority.runner)
+        authority.sessions.setdefault(ref.session_id, LiveSession(source, entry.session_key))
+        prepared.update(ref=ref, entry=entry, payload=deepcopy(payload))
+        return await asyncio.to_thread(write)
+
+    def admitted(row):
+        if replaced:  # cancelled in the committed write; an exact replay cancels nothing
+            authority._settle_cancelled(prepared['ref'], replaces)
+        return authority._admitted(prepared['ref'], event, row)
 
     def admit():
-        # A replaced tick is cancelled in this admission's own transaction; one claimed or settled first
-        # (its output already ran) refuses the replacement. A folded completion must also still be the
-        # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
-        # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
-        gate = authority.gate_refusal()
+        # Preserve serving's replacement/fold and existing-only replay gates in the same write.
+        gate = authority.gate_refusal(guard)
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
-        row, created = store.admissions.admit(
-            epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
-            request_id=identity, payload=payload, gate=gate,
+        row, created = authority_persistence(authority).admissions.admit(
+            epoch=authority.epoch, principal_id='automation:' + prepared['entry'].session_key,
+            session_id=prepared['ref'].session_id, request_id=identity, payload=prepared['payload'], gate=gate,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)))
         replaced[:] = [replaces] if created and replaces is not None else []
         if replay is not None:
             replay.created = created
         return admission_row(row)
-    return await tracked_write(authority, admit, then=admitted, ordered=True,
-                               after=partial(authority._schedule_admitted, ref),
-                               refused=partial(authority._wake_full_fifo, ref))
+
+    # runner executes INSIDE serving's ordered reservation: later human input cannot overtake
+    # the yielding snapshot. Its deadline expires before admit() can own any durable row.
+    return await tracked_write(authority, admit, runner=run, then=admitted, ordered=True,
+        after=lambda row: authority._schedule_admitted(prepared['ref'], row),
+        refused=lambda exc: authority._wake_full_fifo(prepared['ref'], exc) if 'ref' in prepared else None)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
@@ -994,7 +1073,20 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         await authority.admit_automation(adapter, event, identity, replay=replay)
         return True
     from gateway.session_envelope import restore_native
-    envelope = committed_route_envelope(authority, entry)
+    guard = _automation_route_guard(authority, key)
+    target, generation = entry.session_id, authority.route_epoch(key)
+
+    def read_envelope():
+        envelope = committed_route_envelope(authority, entry)
+        guard()
+        return envelope
+
+    envelope = await _automation_read(authority, read_envelope)
+    # No SQLite on the loop: compression validation ran in read_envelope and runs again
+    # in the snapshot/write guard. A user boundary after that read still invalidates it.
+    current = route_entry(authority, key)
+    if current is None or current.suspended or authority.route_epoch(key) != generation:
+        raise AuthorityRefusal('admission_conflict')
     if envelope is None:
         return False
     # The route's committed source, which ``snapshot_automation`` re-derives and compares.
@@ -1002,7 +1094,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         k: v for k, v in envelope.items() if k != 'media'}}, runner)
     event = MessageEvent(text=text, message_type=MessageType.TEXT, source=restored.source, internal=True,
                          message_id=identity, metadata={'gateway_session_key': key,
-                                                        'gateway_session_id': entry.session_id,
+                                                        'gateway_session_id': target,
                                                         **(metadata or {})})
     # A heartbeat-form wake (``/loop … --later --forever``) delivers as quietly as a heartbeat did.
     event._heartbeat_session_id = heartbeat_session_id
